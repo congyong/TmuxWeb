@@ -103,6 +103,22 @@
       catch { prompt('复制导入链接（含此分享的访问凭证）',url); }
     } catch (error) { note(error.message); }
   }
+  // For a cloud bot (a GPT Action, any agent that can call HTTP): where to call and with what.
+  async function copyBotAccess() {
+    try {
+      const response = await send(share.page + '/api/relay-key',{method:'POST',cache:'no-store'});
+      if (!response.ok) throw new Error('无法取得 Relay 凭证（' + response.status + '）');
+      const key = (await response.json()).key, base = location.origin + share.page + '/api/relay';
+      const text = ['TmuxWeb 会话接口（给云端机器人用，凭证只对这一个会话有效）',
+        '接口说明 (OpenAPI): ' + base + '/openapi.json',
+        '认证: Authorization: Bearer ' + key,
+        key.startsWith('w.') ? '提问并等回答: POST ' + base + '/ask   {"text":"…","wait":45}' : '此凭证只读，不能发消息',
+        '读取最近消息: GET ' + base,
+        '回答 status=pending 表示还在处理：稍后用读取接口取结果，不要重复提问。'].join('\n');
+      try { await navigator.clipboard.writeText(text); note('已复制，交给机器人即可；凭证请勿公开'); }
+      catch { prompt('复制机器人接入说明（含此分享的访问凭证）',text); }
+    } catch (error) { note(error.message); }
+  }
   // The empty states, said for someone who was handed a link and has no tmux of their own.
   share.landing = (title,detail) => {
     const bot = share.kind === 'bot';
@@ -192,6 +208,13 @@
       copy.textContent = '复制 Relay 导入链接';
       copy.onclick = copyRelayLink;
       bar.append(copy);
+      const bot = document.createElement('button');
+      bot.type = 'button';
+      bot.id = 'copy-bot-access';
+      bot.textContent = '机器人接入';
+      bot.title = '复制接口地址和凭证，让云端机器人通过 HTTP 和这个会话对话';
+      bot.onclick = copyBotAccess;
+      bar.append(bot);
     }
     // The bar heads the conversation; Chat and terminal start below it, however tall it wraps.
     document.querySelector('#main > .conversation')?.prepend(bar);

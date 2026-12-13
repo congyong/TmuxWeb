@@ -249,7 +249,7 @@ class SettingsPageWiringTests(unittest.TestCase):
         # 子节点(让别人接入) / 添加子节点 / 修改密码 / 直连地址 / 导入导出 / 插件 / 主题
         # —— every one of them starts collapsed
         # 又多了「公网地址（零配置）」一行
-        self.assertEqual(script.count('class="ts-row"'), 7, '公网地址；「实验性」一节已移除')
+        self.assertEqual(script.count('class="ts-row"'), 8, '公网地址、外部机器人；「实验性」一节已移除')
         self.assertIn("/api/system/addresses", script)
         self.assertIn('id="ts-direct-panel"', script)
         # Chat 的交互显示方式在控制台内选择

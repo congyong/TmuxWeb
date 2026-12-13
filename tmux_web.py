@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import suppress
 import base64
 import copy
 import hashlib
@@ -72,6 +73,7 @@ from tmuxweb import agent_models
 import agent_skills
 from tmuxweb import pane_restart, harness_maintenance, hibernation, sleep_owner
 from tmuxweb import compression
+from tmuxweb import bot_mailbox
 import agent_prompts
 import terminal_selection
 from tmuxweb import needs_you_inbox
@@ -1581,6 +1583,20 @@ class RelayChatMessage(BaseModel):
     text: str = Field(min_length=1, max_length=20000)
 
 
+class ExternalBotRequest(BaseModel):
+    name: str = Field(min_length=2, max_length=24)
+    webhook_url: str = Field(default="", max_length=500)
+
+
+class ExternalBotReply(BaseModel):
+    text: str = Field(min_length=1, max_length=100_000)
+
+
+class RelayChatAsk(RelayChatMessage):
+    # Cloud bots give an HTTP call well under a minute; the answer can be collected later.
+    wait: int = Field(default=45, ge=5, le=120)
+
+
 class InputRequest(BaseModel):
     text: str = Field(min_length=1, max_length=100_000)
     submit: bool = True
@@ -2514,6 +2530,11 @@ def create_app(
     share_lock = threading.Lock()
     login_limiter = LoginRateLimiter()
     ensure_share_schema(share_connection)
+    # Bots outside TmuxWeb: what agents here ask them waits in a mailbox they collect over HTTP.
+    mailbox = bot_mailbox.Mailbox(share_connection, share_lock)
+    mailbox_waiters: dict[str, asyncio.Future] = {}
+    mailbox_news: dict[str, asyncio.Event] = {}
+    mailbox_tasks: set = set()
     # Production reuses the persisted host credential key. Injected stores may only supply a session secret.
     import_cipher = getattr(remote_hosts, "fernet", None) or Fernet(base64.urlsafe_b64encode(
         hmac.digest(secret.encode(), b"tmuxweb-imported-chat-storage", "sha256")))
@@ -2890,6 +2911,12 @@ def create_app(
     def relay_target(target: str):
         """Resolve a relay target to (transport, pane_id, pane, host_name)."""
         target = relay_ref(target)
+        outside = bot_mailbox.name_of(target)
+        if outside:
+            if not mailbox.get(outside):
+                raise HTTPException(404, "没有这个外部机器人")
+            # No terminal and no harness: the request waits in its mailbox.
+            return None, outside, dict(id=target, provider="bot", command="bot", title=outside), "external"
         if chat_ref(target):
             # A harness chat has no terminal; its plugin delivers the message through the harness.
             return manager.loaded["dsh"].relay_target(target)
@@ -4909,6 +4936,8 @@ def create_app(
                             path=f"/share/{slug}")
         return response
 
+    relay_ask_poll = float(os.environ.get("TMUX_WEB_RELAY_ASK_POLL") or 1.5)
+
     @app.post("/share/{slug}/api/relay-key")
     async def share_relay_key(request: Request, slug: str):
         row = get_share(slug)
@@ -4957,6 +4986,73 @@ def create_app(
             except (TmuxError, RuntimeError, OSError, federation.FederationError) as exc:
                 raise HTTPException(502, "分享端未确认发送，请先读取对话再决定是否重试") from exc
         return {"status": "unconfirmed" if submitted is False else "submitted"}
+
+    async def relay_turns(row):
+        data = await read_share_transcript(row, 300)
+        return [m for m in data.get("messages") or [] if m.get("role") in ("user", "assistant")]
+
+    @app.post("/share/{slug}/api/relay/ask")
+    async def ask_shared_chat(request: Request, slug: str, payload: RelayChatAsk):
+        """One call for a bot that cannot be called back: send, then hold until the turn is answered."""
+        row = relay_share(request, slug, write=True)
+        before = len(await relay_turns(row))
+        sent = await send_shared_chat(request, slug, RelayChatMessage(text=payload.text))
+        deadline = time.monotonic() + payload.wait
+        reply = seen = ""
+        while time.monotonic() < deadline:
+            await asyncio.sleep(relay_ask_poll)
+            row = relay_share(request, slug, write=True)
+            turns = await relay_turns(row)
+            # The window may have slid: then the answer is whatever follows the last thing said to it.
+            fresh = turns[before:] if len(turns) > before else []
+            if not fresh:
+                last = max((i for i, m in enumerate(turns) if m["role"] == "user"), default=-1)
+                fresh = turns[last + 1:] if before >= 300 else []
+            reply = "\n\n".join(str(m.get("text") or "") for m in fresh if m["role"] == "assistant").strip()
+            pane = await asyncio.to_thread(validate_shared_session, row)
+            if reply and reply == seen and not await asyncio.to_thread(pane_is_busy, pane):
+                return JSONResponse({"status": "answered", "reply": reply[:20000]}, headers={"Cache-Control":"no-store"})
+            seen = reply
+        return JSONResponse({"status": "pending", "sent": sent["status"], "reply": reply[:20000]},
+                            headers={"Cache-Control":"no-store"})
+
+    @app.get("/share/{slug}/api/relay/openapi.json")
+    async def shared_chat_openapi(request: Request, slug: str):
+        """What a cloud bot imports to talk to this one chat. It names no secret and no content."""
+        get_share(slug)
+        proxied = trust_proxy and (request.headers.get("x-forwarded-proto") or "").lower() == "https"
+        origin = ("https" if proxied else request.url.scheme) + "://" + request.headers.get("host", request.url.netloc)
+        text = {"type": "object", "required": ["text"], "properties": {"text": {"type": "string", "maxLength": 20000}}}
+        reply = {"type": "object", "properties": {
+            "status": {"type": "string", "enum": ["answered", "pending"]}, "reply": {"type": "string"}}}
+        return JSONResponse({
+            "openapi": "3.1.0",
+            "info": {"title": "TmuxWeb shared chat", "version": "1",
+                     "description": "Talk to one shared agent chat. Send the share's relay key as a Bearer token."},
+            "servers": [{"url": origin + "/share/" + slug + "/api"}],
+            "components": {"securitySchemes": {"relayKey": {"type": "http", "scheme": "bearer"}}},
+            "security": [{"relayKey": []}],
+            "paths": {
+                "/relay/ask": {"post": {
+                    "operationId": "askAgent",
+                    "summary": "Send a message and wait for the agent's answer.",
+                    "description": "Returns status=answered with the reply. status=pending means the agent is still "
+                                   "working: call readChat later instead of asking again.",
+                    "requestBody": {"required": True, "content": {"application/json": {"schema": {
+                        **text, "properties": {**text["properties"],
+                                               "wait": {"type": "integer", "minimum": 5, "maximum": 120, "default": 45}}}}}},
+                    "responses": {"200": {"description": "answer or pending",
+                                          "content": {"application/json": {"schema": reply}}}}}},
+                "/relay": {
+                    "get": {"operationId": "readChat", "summary": "Read the latest messages of the chat.",
+                            "responses": {"200": {"description": "latest messages", "content": {"application/json": {
+                                "schema": {"type": "object", "properties": {"messages": {"type": "array", "items": {
+                                    "type": "object", "properties": {"role": {"type": "string"},
+                                                                     "text": {"type": "string"}}}}}}}}}}},
+                    "post": {"operationId": "sendMessage", "summary": "Send a message without waiting.",
+                             "requestBody": {"required": True, "content": {"application/json": {"schema": text}}},
+                             "responses": {"200": {"description": "submitted"}}}}},
+        }, headers={"Cache-Control": "no-store"})
 
     def imported_listing():
         with share_lock:
@@ -11304,6 +11400,165 @@ def create_app(
             return HTTPException(403, "child denied relay access")
         return HTTPException(503, "child relay unavailable")
 
+    def mailbox_sender(caller):
+        """How the bot is told who asked: the asker's #N, when it has one."""
+        if not caller:
+            return ""
+        with suppress(Exception):
+            return "#%d" % home.ensure_numbers([caller])[caller]
+        return ""
+
+    async def mailbox_post(name, text, *, caller="", needs_reply=True, waiter=None):
+        sender = await asyncio.to_thread(mailbox_sender, caller)
+        ident = await asyncio.to_thread(lambda: mailbox.add(name, text, caller=caller, sender=sender,
+                                                            needs_reply=needs_reply))
+        if waiter is not None:
+            mailbox_waiters[ident] = waiter
+        mailbox_news.setdefault(name, asyncio.Event()).set()
+        bot = await asyncio.to_thread(mailbox.get, name)
+        if bot and bot["webhook_url"]:
+            event = {"id": ident, "bot": name, "from": sender, "text": text, "needs_reply": needs_reply}
+
+            async def push():
+                try:
+                    reply = await asyncio.to_thread(bot_mailbox.post_webhook, bot["webhook_url"],
+                                                    bot["webhook_secret"], event)
+                except (OSError, ValueError) as exc:
+                    relay_log.appendleft({"at": time.time(), "target": bot_mailbox.ref(name), "source": "webhook",
+                                          "status": "error", "question": str(exc)[:400], "elapsed": 0})
+                    return
+                if reply and needs_reply:
+                    with suppress(KeyError, ValueError):
+                        await mailbox_reply(name, ident, reply)
+            task = asyncio.create_task(push())
+            mailbox_tasks.add(task)
+            task.add_done_callback(mailbox_tasks.discard)
+        return ident
+
+    async def mailbox_reply(name, ident, text):
+        row = await asyncio.to_thread(mailbox.answer, name, ident, text)
+        waiter = mailbox_waiters.pop(ident, None)
+        if waiter is not None and not waiter.done():
+            waiter.set_result(text)
+        elif row["caller"]:
+            # Nobody is holding the line any more (a notice, or an ask that timed out): hand it to the asker.
+            note = f"[外部机器人 {name} 对请求 {ident} 的答复]\n{text}"
+            with suppress(HTTPException, RelayTimeoutError):
+                await perform_relay_message(RelayMessageRequest(target=row["caller"], text=note[:100_000]))
+
+    def external_peers():
+        bots = mailbox.listing()
+        numbers = home.ensure_numbers([bot_mailbox.ref(bot["name"]) for bot in bots])
+        return [dict(id=bot_mailbox.ref(bot["name"]), number=numbers[bot_mailbox.ref(bot["name"])],
+                     handle="#%d" % numbers[bot_mailbox.ref(bot["name"])], host_name="external", target="external",
+                     provider="bot", status="idle", path="", title=bot["name"]) for bot in bots]
+
+    def bot_caller(request, name):
+        header = request.headers.get("authorization", "").split(None, 1)
+        bot = mailbox.verify(name, header[1]) if len(header) == 2 and header[0].lower() == "bearer" else None
+        if bot is None:
+            raise HTTPException(401, "机器人凭证无效")
+        return bot
+
+    def request_origin(request):
+        proxied = trust_proxy and (request.headers.get("x-forwarded-proto") or "").lower() == "https"
+        return ("https" if proxied else request.url.scheme) + "://" + request.headers.get("host", request.url.netloc)
+
+    @app.get("/api/ext-bots")
+    async def list_external_bots(request: Request):
+        require_auth(request)
+        return {"bots": await asyncio.to_thread(external_peer_rows)}
+
+    def external_peer_rows():
+        numbers = {peer["title"]: peer["number"] for peer in external_peers()}
+        return [dict(bot, number=numbers.get(bot["name"])) for bot in mailbox.listing()]
+
+    @app.post("/api/ext-bots", status_code=201)
+    async def add_external_bot(request: Request, payload: ExternalBotRequest):
+        require_auth(request)
+        try:
+            made = await asyncio.to_thread(mailbox.create, payload.name.strip(), payload.webhook_url)
+        except KeyError as exc:
+            raise HTTPException(409, "已有同名的外部机器人") from exc
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+        number = (await asyncio.to_thread(external_peers) and
+                  home.ensure_numbers([bot_mailbox.ref(made["name"])])[bot_mailbox.ref(made["name"])])
+        # The token and signing secret are shown this once; only a hash of the token is kept.
+        return JSONResponse(dict(made, number=number, base=request_origin(request) + "/bot/" + made["name"] + "/api"),
+                            status_code=201, headers={"Cache-Control": "no-store"})
+
+    @app.delete("/api/ext-bots/{name}")
+    async def remove_external_bot(request: Request, name: str):
+        require_auth(request)
+        if not await asyncio.to_thread(mailbox.remove, name):
+            raise HTTPException(404, "没有这个外部机器人")
+        for ident in [key for key, waiter in mailbox_waiters.items() if waiter.done()]:
+            mailbox_waiters.pop(ident, None)
+        return {"removed": True}
+
+    @app.get("/bot/{name}/api/inbox")
+    async def external_bot_inbox(request: Request, name: str, wait: int = 0):
+        """What agents here have asked this bot. With wait, holds until something arrives."""
+        bot_caller(request, name)
+        deadline = time.monotonic() + max(0, min(wait, 50))
+        while True:
+            news = mailbox_news.setdefault(name, asyncio.Event())
+            news.clear()
+            items = await asyncio.to_thread(mailbox.take, name)
+            left = deadline - time.monotonic()
+            if items or left <= 0:
+                return JSONResponse({"requests": items}, headers={"Cache-Control": "no-store"})
+            with suppress(TimeoutError):
+                await asyncio.wait_for(news.wait(), left)
+            bot_caller(request, name)
+
+    @app.post("/bot/{name}/api/inbox/{ident}/reply")
+    async def external_bot_reply(request: Request, name: str, ident: str, payload: ExternalBotReply):
+        bot_caller(request, name)
+        if not payload.text.strip():
+            raise HTTPException(422, "答复不能为空")
+        try:
+            await mailbox_reply(name, ident, payload.text.strip())
+        except KeyError as exc:
+            raise HTTPException(404, "没有这条请求") from exc
+        except ValueError as exc:
+            raise HTTPException(409, str(exc)) from exc
+        return {"status": "delivered"}
+
+    @app.get("/bot/{name}/api/openapi.json")
+    async def external_bot_openapi(request: Request, name: str):
+        if not bot_mailbox.NAME.fullmatch(name):
+            raise HTTPException(404, "没有这个外部机器人")
+        item = {"type": "object", "properties": {
+            "id": {"type": "string"}, "from": {"type": "string"}, "text": {"type": "string"},
+            "needs_reply": {"type": "boolean"}, "created": {"type": "number"}}}
+        return JSONResponse({
+            "openapi": "3.1.0",
+            "info": {"title": "TmuxWeb bot mailbox", "version": "1",
+                     "description": "Requests that agents in TmuxWeb sent to this bot. Send the bot token as a Bearer token."},
+            "servers": [{"url": request_origin(request) + "/bot/" + name + "/api"}],
+            "components": {"securitySchemes": {"botToken": {"type": "http", "scheme": "bearer"}}},
+            "security": [{"botToken": []}],
+            "paths": {
+                "/inbox": {"get": {
+                    "operationId": "readInbox",
+                    "summary": "Read the requests waiting for this bot.",
+                    "description": "Requests with needs_reply=true stay listed until answered with replyToRequest. "
+                                   "Notices (needs_reply=false) are listed once.",
+                    "parameters": [{"name": "wait", "in": "query", "required": False,
+                                    "description": "Seconds to hold the call until a request arrives (0-50).",
+                                    "schema": {"type": "integer", "minimum": 0, "maximum": 50, "default": 0}}],
+                    "responses": {"200": {"description": "waiting requests", "content": {"application/json": {
+                        "schema": {"type": "object", "properties": {"requests": {"type": "array", "items": item}}}}}}}}},
+                "/inbox/{id}/reply": {"post": {
+                    "operationId": "replyToRequest", "summary": "Answer one request by its id.",
+                    "parameters": [{"name": "id", "in": "path", "required": True, "schema": {"type": "string"}}],
+                    "requestBody": {"required": True, "content": {"application/json": {"schema": {
+                        "type": "object", "required": ["text"], "properties": {"text": {"type": "string"}}}}}},
+                    "responses": {"200": {"description": "delivered to the asking agent"}}}}},
+        }, headers={"Cache-Control": "no-store"})
+
     async def perform_relay_message(payload: RelayMessageRequest, *, retry=True):
         chat_loop()
         transport, actual, pane, host = await asyncio.to_thread(relay_target, payload.target)
@@ -11316,6 +11571,16 @@ def create_app(
             raise HTTPException(409, "目标已不是 agent 会话，请重新选择")
         if chat_ref(target) and (payload.delegate or payload.return_result or not payload.submit):
             raise HTTPException(422, "dsh 对话只支持直接发送；需要它的回复时请用 ask_agent")
+        if bot_mailbox.name_of(target):
+            if not payload.submit:
+                raise HTTPException(422, "外部机器人没有输入框，只能直接发送")
+            wanted = payload.return_result or payload.delegate
+            ident = await mailbox_post(actual, payload.text, caller=parent, needs_reply=wanted)
+            relay_log.appendleft({"at": time.time(), "target": target, "source": "message",
+                                  "status": "sent", "question": payload.text[:400], "elapsed": 0})
+            return {"status": "sent", "target": payload.target, "pane": target, "host": host, "call": ident,
+                    "submitted": True, "retrying": False, "return_result": payload.return_result,
+                    **({"return_state": "waiting"} if payload.return_result else {})}
         if payload.delegate and (not parent or parent == target or not payload.submit or len(payload.text) > 20000):
             raise HTTPException(422, "委派需要发送方、不同的接收方和可提交的任务")
         text = payload.text
@@ -11376,6 +11641,26 @@ def create_app(
                 parent = await asyncio.to_thread(relay_ref, parent)
             except HTTPException:
                 pass  # Preserve a historical caller label even if its pane is gone.
+        if bot_mailbox.name_of(target):
+            call = calls_store.start(parent, target, payload.question, payload.source, timeout=payload.timeout)
+            answered = asyncio.get_running_loop().create_future()
+            ident = await mailbox_post(pane_id, payload.question, caller=parent, needs_reply=True, waiter=answered)
+            calls_store.progress(call.id, "submitted")
+            try:
+                reply = await asyncio.wait_for(answered, payload.timeout)
+            except TimeoutError as exc:
+                # The request stays in the mailbox; a late answer is forwarded to the asker.
+                mailbox_waiters.pop(ident, None)
+                note = f"外部机器人 {pane_id} 在 {payload.timeout} 秒内没有答复。请求 {ident} 仍在它的信箱里，答复到达后会转发给提问方。"
+                calls_store.finish(call.id, status="timeout", error=note)
+                raise RelayTimeoutError(note, "") from exc
+            elapsed = round(time.monotonic() - started, 2)
+            calls_store.finish(call.id, reply=reply, status="ok")
+            relay_log.appendleft({"at": time.time(), "target": payload.target, "source": payload.source,
+                                  "status": "ok", "question": payload.question[:400],
+                                  "reply": reply[:400], "elapsed": elapsed})
+            return {"reply": reply, "pane": target, "elapsed": elapsed, "target": payload.target,
+                    "host": host_name, "provider": provider, "call": call.id}
         if chat_ref(target):
             # No screen to watch for a marker: the harness itself says when the turn ends.
             origin = f" · {payload.source}" if payload.source else ""
@@ -11714,7 +11999,7 @@ def create_app(
         relay_log=relay_log,
         relay_ask=perform_relay_ask, relay_message=perform_relay_message,
         relay_target=relay_target,
-        collect_pane_states=collect_pane_states,
+        collect_pane_states=lambda: collect_pane_states() + external_peers(),
         resend=resend_manager,
         version=os.environ.get("TMUX_WEB_VERSION", ""),
     )

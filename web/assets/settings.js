@@ -292,6 +292,31 @@
       </div>
     </section>
 
+    <section class="ts-block">
+      <button class="ts-row" type="button" id="ts-bots-toggle" aria-expanded="false" aria-controls="ts-bots-panel">
+        <span>外部机器人</span>
+        <span class="ts-tail"><span class="ts-hint" id="ts-bots-count"></span><span class="ts-caret" aria-hidden="true"></span></span>
+      </button>
+      <div class="ts-panel" id="ts-bots-panel" hidden>
+        <p class="ts-hint">登记一个 TmuxWeb 之外的机器人（如云端助手）。这里的 agent 可以用它的编号向它提问；机器人通过 HTTP 取走请求并答复。</p>
+        <div class="ts-plugins" id="ts-bots"></div>
+        <label class="ts-field">名字（小写字母、数字、连字符）
+          <input id="ts-bot-name" type="text" maxlength="24" autocomplete="off" autocapitalize="none" spellcheck="false" placeholder="dot">
+        </label>
+        <label class="ts-field">Webhook 地址（可选；机器人有固定接收地址时填）
+          <input id="ts-bot-webhook" type="url" maxlength="500" autocomplete="off" placeholder="https://">
+        </label>
+        <div class="ts-btns"><button class="ts-btn primary" type="button" id="ts-bot-add">添加</button></div>
+        <p class="ts-state" id="ts-bot-state" role="status"></p>
+        <div id="ts-bot-access-box" hidden>
+          <p class="ts-hint">接入说明只显示这一次，请现在复制并交给机器人；凭证请勿公开。</p>
+          <textarea id="ts-bot-access" readonly rows="8" aria-label="机器人接入说明"
+            style="width:100%;box-sizing:border-box;padding:8px 10px;border:1px solid var(--line,#dddcd5);border-radius:9px;background:var(--card);color:var(--ink);font:12px/1.5 ui-monospace,monospace;resize:vertical"></textarea>
+          <div class="ts-btns"><button class="ts-btn" type="button" id="ts-bot-copy">复制</button></div>
+        </div>
+      </div>
+    </section>
+
 
     <section class="ts-block">
       <button class="ts-row" type="button" id="ts-tunnel-toggle" aria-expanded="false" aria-controls="ts-tunnel-panel">
@@ -827,6 +852,69 @@
       </div>`).join('');
   }
 
+  // ---------------------------------------------------------------- external bots
+  function renderBots(list) {
+    const count = $('ts-bots-count');
+    if (count) count.textContent = list.length ? `${list.length} 个` : '';
+    $('ts-bots').innerHTML = list.length ? list.map(bot => `
+      <div class="ts-plugin" data-bot="${esc(bot.name)}">
+        <div class="ts-plugin-main">
+          <span class="ts-plugin-name">${esc(bot.name)}</span><span class="ts-plugin-ver">#${esc(bot.number ?? '')}</span>
+          <p class="ts-hint">${bot.waiting ? `${bot.waiting} 条请求等它处理` : '信箱是空的'} · ${bot.seen ? '最近来取：' + new Date(bot.seen * 1000).toLocaleString() : '还没来取过'}${bot.webhook_url ? ' · Webhook：' + esc(bot.webhook_url) : ''}</p>
+        </div>
+        <button class="ts-btn danger" type="button" data-bot-remove="${esc(bot.name)}">移除</button>
+      </div>`).join('') : '<p class="ts-hint">还没有登记外部机器人。</p>';
+  }
+
+  async function loadBots() {
+    if (!$('ts-bots')) return;
+    try {
+      renderBots((await api('/api/ext-bots')).bots || []);
+    } catch (error) {
+      $('ts-bots').innerHTML = `<p class="ts-state bad">读取失败：${esc(error.message)}</p>`;
+    }
+  }
+
+  async function addBot() {
+    const name = $('ts-bot-name').value.trim().toLowerCase();
+    const button = $('ts-bot-add');
+    button.disabled = true;
+    try {
+      const made = await api('/api/ext-bots', {method: 'POST', headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({name, webhook_url: $('ts-bot-webhook').value.trim()})});
+      const lines = [`TmuxWeb 信箱（外部机器人 ${made.name}，编号 #${made.number}）`,
+        '接口说明 (OpenAPI): ' + made.base + '/openapi.json',
+        '认证: Authorization: Bearer ' + made.token,
+        '取请求: GET ' + made.base + '/inbox?wait=30   （没有请求时最多挂 30 秒）',
+        '答复: POST ' + made.base + '/inbox/<请求id>/reply   {"text":"…"}',
+        'needs_reply 为 true 的请求在答复前会一直留在信箱里；为 false 的通知只给一次。'];
+      if (made.webhook_secret) lines.push('Webhook 签名密钥: ' + made.webhook_secret,
+        '每个请求会 POST 到 ' + made.webhook_url + '，请求头 X-TmuxWeb-Signature 为 sha256=HMAC-SHA256(密钥, 请求体)。',
+        '可以在响应里直接答复：{"reply":"…"}，也可以稍后调用答复接口。');
+      $('ts-bot-access').value = lines.join('\n');
+      $('ts-bot-access-box').hidden = false;
+      $('ts-bot-name').value = $('ts-bot-webhook').value = '';
+      note($('ts-bot-state'), `已添加。这里的 agent 可以向 #${made.number} 提问。`, 'ok');
+      await loadBots();
+    } catch (error) {
+      note($('ts-bot-state'), '添加失败：' + error.message, 'bad');
+    } finally {
+      button.disabled = false;
+    }
+  }
+
+  async function removeBot(name) {
+    if (!confirm(`移除外部机器人 ${name}？它的凭证会立刻失效，信箱里未处理的请求也会删除。`)) return;
+    try {
+      await api('/api/ext-bots/' + encodeURIComponent(name), {method: 'DELETE'});
+      $('ts-bot-access-box').hidden = true;
+      note($('ts-bot-state'), '已移除 ' + name, 'ok');
+      await loadBots();
+    } catch (error) {
+      note($('ts-bot-state'), '移除失败：' + error.message, 'bad');
+    }
+  }
+
   async function loadPlugins() {
     const box = $('ts-plugins');
     if (!box) return;
@@ -1087,6 +1175,7 @@
     loadSidebarPref();
     loadPreviewPref();
     loadPlugins();          // fills the row's counter; the list itself stays collapsed
+    loadBots();
     loadDirectEntries();
     loadTransferPref();
     loadChildKeys();
@@ -1155,7 +1244,8 @@
     sections = [['ts-child-toggle', 'ts-child-panel'],
                 ['ts-pw-toggle', 'ts-pw-panel'], ['ts-direct-toggle', 'ts-direct-panel'],
                 ['ts-io-toggle', 'ts-io-panel'],
-                ['ts-plugin-toggle', 'ts-plugin-panel'], ['ts-theme-toggle', 'ts-theme-panel']];
+                ['ts-plugin-toggle', 'ts-plugin-panel'], ['ts-bots-toggle', 'ts-bots-panel'],
+                ['ts-theme-toggle', 'ts-theme-panel']];
     for (const [toggleId] of sections) $(toggleId).onclick = () => {
       toggleSection(toggleId);
       if (toggleId === 'ts-plugin-toggle' && !$('ts-plugin-panel').hidden) loadPlugins();
@@ -1253,6 +1343,16 @@
     $('ts-themes').addEventListener('click', event => {
       const button = event.target.closest('[data-theme]');
       if (button) chooseTheme(button.dataset.theme);
+    });
+    $('ts-bot-add').addEventListener('click', addBot);
+    $('ts-bots').addEventListener('click', event => {
+      const button = event.target.closest('[data-bot-remove]');
+      if (button) removeBot(button.dataset.botRemove);
+    });
+    $('ts-bot-copy').addEventListener('click', async () => {
+      const box = $('ts-bot-access');
+      try { await navigator.clipboard.writeText(box.value); note($('ts-bot-state'), '已复制', 'ok'); }
+      catch { box.focus(); box.select(); note($('ts-bot-state'), '请手动复制上面的内容', ''); }
     });
     $('ts-plugins').addEventListener('click', event => {
       const button = event.target.closest('[data-toggle]');

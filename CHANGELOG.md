@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.88.0
+
+- 外部机器人信箱：在「设置 → 外部机器人」登记一个 TmuxWeb 之外的机器人后，它和其他 agent 一样有编号，这里的 agent 可以用 `ask_agent` / `send_agent` 向它提请求。机器人通过 HTTP 长轮询取走请求并按编号答复，也可以登记带签名的 Webhook 即时接收。超时后才到的答复会转发给提问的 agent。详见 docs/bot-http.md。
+
+## 0.87.0
+
+- 云端机器人接入：分享页新增「机器人接入」按钮，复制接口地址和只对该会话有效的凭证。机器人一次 HTTP 调用即可向会话提问并拿到回答（`POST /share/<分享名>/api/relay/ask`），并提供可直接导入的 OpenAPI 描述。详见 docs/bot-http.md。
+
 ## 0.86.0
 
 - 对话里“查看终端”的按键行，在 Ctrl+D 旁边新增 Ctrl+S（Kimi 用它把排队消息立刻送进当前这一轮）。

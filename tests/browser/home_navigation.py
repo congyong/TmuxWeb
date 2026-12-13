@@ -63,6 +63,11 @@ def main():
                 if url.path.endswith("/restart-resume"):
                     writes.append(url.path)
                     return req.fulfill(json={"session_id":"original-session"})
+                if url.path.startswith("/api/ext-bots"):
+                    response = client.request(req.request.method, url.path, content=req.request.post_data_buffer,
+                                              headers={"Content-Type":"application/json"})
+                    return req.fulfill(status=response.status_code,body=response.content,
+                                       content_type=response.headers.get("content-type","text/plain"))
                 if url.path in ("/","/grid","/home","/api/settings","/api/plugins") or url.path.startswith("/assets/"):
                     response = client.get(url.path,params=url.query)
                     return req.fulfill(status=response.status_code,body=response.content,
@@ -206,6 +211,25 @@ def main():
             expect(plugin.get_by_role("switch")).to_have_accessible_name("停用 WebSocket Transport")
             expect(page.locator('#ts-plugins [data-plugin="example"]')).to_have_count(0)
             assert plugin.evaluate("e=>e.scrollWidth<=e.clientWidth+1 && e.getBoundingClientRect().right<=innerWidth")
+            # An outside bot is registered here; its access details are shown once and it can be removed.
+            page.locator('[aria-controls="ts-bots-panel"]').click()
+            expect(page.locator("#ts-bots")).to_contain_text("还没有登记外部机器人")
+            page.locator("#ts-bot-name").fill("Bad Name")
+            page.locator("#ts-bot-add").click()
+            expect(page.locator("#ts-bot-state")).to_contain_text("添加失败")
+            page.locator("#ts-bot-name").fill("dot")
+            page.locator("#ts-bot-add").click()
+            access=page.locator("#ts-bot-access")
+            expect(access).to_be_visible()
+            expect(access).to_have_value(__import__("re").compile(r"Bearer twbot_[a-f0-9]{48}"))
+            expect(access).to_have_value(__import__("re").compile(r"/bot/dot/api/inbox\?wait=30"))
+            row=page.locator('#ts-bots [data-bot="dot"]')
+            expect(row).to_contain_text("信箱是空的")
+            assert row.evaluate("e=>e.getBoundingClientRect().right<=innerWidth") and access.evaluate("e=>e.getBoundingClientRect().right<=innerWidth")
+            page.once("dialog",lambda dialog:dialog.accept())
+            row.get_by_role("button",name="移除").click()
+            expect(page.locator("#ts-bots")).to_contain_text("还没有登记外部机器人")
+            expect(access).to_be_hidden()
             expect(page).to_have_url(base+"/home")
             page.locator("#ts-close").click()
             expect(page.locator("#ts-dialog")).not_to_be_visible()

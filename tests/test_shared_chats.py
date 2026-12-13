@@ -14,6 +14,53 @@ from tmuxweb import shared_chats
 
 
 class ImportedChatTests(unittest.TestCase):
+    def test_a_cloud_bot_asks_and_gets_the_answer_in_one_call(self):
+        tmux = FakeTmux()
+        tmux.panes[0]["command"] = "claude"
+        turns = [{"role":"user","text":"earlier"},{"role":"assistant","text":"earlier answer"}]
+        base = tmux.transcript
+        def transcript(pane_id, limit=200, refresh=False, pane=None):
+            return dict(base(pane_id, limit, refresh, pane), messages=list(turns))
+        tmux.transcript = transcript
+        send = tmux.send
+        def answer(pane_id, text, submit=True, pane=None):
+            turns.extend([{"role":"user","text":text},{"role":"assistant","text":"42"}])
+            return send(pane_id, text, submit, pane=pane)
+        tmux.send = answer
+        with patch.dict("os.environ", {"TMUX_WEB_RELAY_ASK_POLL":"0.01"}):
+            owner = TestClient(federation_app(tmux, *memory_stores()))
+        owner.post("/login", data={"password":"unit-test-admin-password"})
+        created = owner.post("/api/shares", json={"pane_id":"%4","slug":"bot-chat","expires_in":3600}).json()
+        src = created["url"]
+        bot = TestClient(owner.app)
+        key = owner.post(src+"/api/relay-key").json()["key"]
+        auth = {"Authorization":"Bearer "+key}
+        # The description is public, names the three calls and holds neither the key nor any message.
+        spec = bot.get(src+"/api/relay/openapi.json")
+        self.assertEqual(spec.status_code, 200)
+        self.assertEqual(spec.json()["servers"][0]["url"], "http://testserver"+src+"/api")
+        self.assertEqual({op["operationId"] for path in spec.json()["paths"].values() for op in path.values()},
+                         {"askAgent","readChat","sendMessage"})
+        self.assertNotIn(key, spec.text)
+        self.assertNotIn("earlier", spec.text)
+        self.assertEqual(bot.get("/share/no-such-chat/api/relay/openapi.json").status_code, 404)
+        self.assertEqual(bot.post(src+"/api/relay/ask", json={"text":"6*7?"}).status_code, 401)
+        done = bot.post(src+"/api/relay/ask", headers=auth, json={"text":"6*7?","wait":5})
+        self.assertEqual(done.json(), {"status":"answered","reply":"42"})
+        self.assertEqual(tmux.sent, [("%4","6*7?",True)])
+        # No answer inside the wait: it says so and asks nothing twice.
+        tmux.send = send
+        slow = bot.post(src+"/api/relay/ask", headers=auth, json={"text":"慢慢来","wait":5})
+        self.assertEqual(slow.json(), {"status":"pending","sent":"submitted","reply":""})
+        self.assertEqual(len(tmux.sent), 2)
+        # A read-only share can read and cannot ask.
+        owner.put("/api/shares/"+created["id"]+"/permissions",
+                  json={"allow_input":False,"allow_terminal":False,"allow_model_switch":False}).raise_for_status()
+        self.assertEqual(bot.post(src+"/api/relay/ask", headers=auth, json={"text":"x"}).status_code, 403)
+        self.assertEqual(len(tmux.sent), 2)
+        for client in (owner, bot):
+            client.close()
+
     def test_relay_obeys_share_permissions_and_lifetime(self):
         tmux = FakeTmux()
         tmux.panes[0]["command"] = "claude"
