@@ -27,8 +27,8 @@ def main():
                 if path=="/api/hosts":
                     return r.fulfill(json={"hosts":[{"id":"localhost","kind":"local","name":"Local","panes":[]}]})
                 if path.endswith("/agents"):
-                    return r.fulfill(json={"bot_agents":["codex"],"agents":[{"name":"codex","label":"Codex"}],
-                        "bots":[{"name":"评审","agent":"codex","id":ident,"home":"/sample/bots/"+ident}] if requests else []})
+                    return r.fulfill(json={"launch_permissions":["hermes"],"bot_agents":["hermes"],"agents":[{"name":"hermes","label":"Codex"}],
+                        "bots":[{"name":"评审","agent":"hermes","id":ident,"home":"/sample/bots/"+ident}] if requests else []})
                 if path=="/api/sessions":
                     requests.append(r.request.post_data_json)
                     return r.fulfill(json={"session":{"session":"bot-review"},"panes":[]})
@@ -44,10 +44,18 @@ def main():
                 elif page.locator('#menu').is_visible() and choice=="new":
                     page.locator('#menu').click()
                 button.click()
+                expect(page.locator("#session-permissions")).to_be_hidden()
+                page.locator("#session-agent").select_option("hermes")
+                expect(page.get_by_label("完整授权",exact=True)).to_be_checked()
                 page.locator("#session-bot").select_option(choice)
+                grant=page.get_by_label("完整授权",exact=True)
+                expect(grant).to_be_checked()
                 if choice=="new":
                     page.locator("#session-bot-name").fill("评审")
+                    expect(page.locator("#session-bot-skills")).to_be_checked()
+                    page.locator("#session-bot-mcp").uncheck()
                 else:
+                    grant.uncheck()
                     expect(page.locator("#session-agent")).to_be_disabled()
                 expect(page.locator("#session-path")).to_be_hidden()
                 for el in page.locator("#session-dialog button:visible,#session-dialog label:visible").all():
@@ -55,8 +63,10 @@ def main():
                 page.locator("#session-create").click()
                 expect(page.locator("#session-dialog")).to_be_hidden()
             assert requests[0]["bot_name"]=="评审" and requests[1]["bot_id"]==ident
+            assert requests[0]["full_access"] is True and requests[1]["full_access"] is False
+            assert requests[0]["inherit_skills"] and not requests[0]["inherit_mcp"]
             assert requests[0]["chat_id"]!=requests[1]["chat_id"]
-            assert all(r["agent"]=="codex" and not r["path"] for r in requests)
+            assert all(r["agent"]=="hermes" and not r["path"] for r in requests)
             assert not errors,errors
             page.close()
             print(f"{width}px pass",flush=True)

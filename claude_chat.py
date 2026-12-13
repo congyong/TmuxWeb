@@ -148,7 +148,7 @@ class Owner:
         return {"status": "closed"}
 
 
-async def run(binary):
+async def run(binary, *launch_args):
     pane, pid, path, listener = ipc.listener_paths("claude")
     changed = asyncio.Event()
     owner = Owner(changed.set)
@@ -177,7 +177,7 @@ async def run(binary):
                 await asyncio.sleep(2)
                 changed.set()
 
-    child = await asyncio.create_subprocess_exec(binary, "--print", "--verbose", "--input-format", "stream-json",
+    child = await asyncio.create_subprocess_exec(binary, *launch_args, "--print", "--verbose", "--input-format", "stream-json",
         "--output-format", "stream-json", "--permission-prompt-tool", "stdio", "--session-id", owner.session,
         stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, limit=ipc.MAX_FRAME)
 
@@ -232,4 +232,4 @@ async def run(binary):
 
 
 if __name__ == "__main__":
-    asyncio.run(run(sys.argv[1]))
+    asyncio.run(run(*sys.argv[1:]))

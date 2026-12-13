@@ -17,6 +17,7 @@ import shutil
 import socket
 import stat
 import struct
+import subprocess
 import sys
 import tempfile
 import threading
@@ -516,6 +517,30 @@ class ExecTests(unittest.TestCase):
     def setUp(self):
         self.resolver = agent_program.TmuxResolver(override="/nonexistent/tmux")
 
+    def test_io_thread_start_failure_reaps_the_command(self):
+        spawned = []
+        popen = subprocess.Popen
+        start = threading.Thread.start
+        def capture(*args, **kwargs):
+            proc = popen(*args, **kwargs)
+            spawned.append(proc)
+            return proc
+        for failure_at in (1, 2, 3):
+            attempts = 0
+            def fail_once(thread):
+                nonlocal attempts
+                attempts += 1
+                if attempts == failure_at:
+                    raise RuntimeError("fixture thread limit")
+                start(thread)
+            with mock.patch.object(subprocess, "Popen", side_effect=capture), \
+                 mock.patch.object(threading.Thread, "start", fail_once):
+                result = agent_program.run_exec({"command":"exec sleep 30"}, self.resolver)
+            self.assertFalse(result["ok"])
+            proc = spawned[-1]
+            self.assertIsNotNone(proc.returncode)
+            self.assertTrue(all(stream.closed for stream in (proc.stdin, proc.stdout, proc.stderr)))
+
     def test_echo_returns_stdout_and_zero(self):
         result = agent_program.run_exec(
             {"op": "exec", "command": "echo hello-agent", "timeout": 5},
@@ -865,9 +890,11 @@ class ConfigTests(unittest.TestCase):
 class InstallTests(unittest.TestCase):
     def setUp(self):
         self._tmp = __import__("tempfile").TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
         self.home = Path(self._tmp.name)
         self._patcher = mock.patch.dict(os.environ, {"HOME": str(self.home)})
         self._patcher.start()
+        self.addCleanup(self._patcher.stop)
         # No systemd user bus in the sandbox: a real probe runs
         # `systemctl --user daemon-reload` and burns its 15s timeout
         # before failing, so pin the answer — the nohup path below is
@@ -876,19 +903,10 @@ class InstallTests(unittest.TestCase):
         self._probe = mock.patch.object(
             agent_program, "_systemd_user_available", return_value=False)
         self._probe.start()
-        self.addCleanup(self._stop_agent)
-
-    def tearDown(self):
-        self._probe.stop()
-        self._patcher.stop()
-        self._tmp.cleanup()
-
-    def _stop_agent(self):
-        try:
-            agent_program.cmd_uninstall(
-                agent_program.build_parser().parse_args(["uninstall"]))
-        except Exception:
-            pass
+        self.addCleanup(self._probe.stop)
+        # unittest runs cleanups last-in-first-out. Uninstall while HOME and
+        # the systemd probe still point at this individual test's sandbox.
+        self.addCleanup(agent_program.cmd_uninstall, self._args(["uninstall"]))
 
     def _args(self, argv):
         return agent_program.build_parser().parse_args(argv)
@@ -1015,6 +1033,22 @@ class InstallTests(unittest.TestCase):
 # systemd probe logic (helpers mocked: the real probe needs a user bus)
 # ---------------------------------------------------------------------------
 
+class InstallIsolationTests(unittest.TestCase):
+    def test_cleanup_sees_only_the_original_temporary_home(self):
+        observed = []
+        def observe_home(_args):
+            observed.append((Path.home(), Path.home().is_dir()))
+            return 0
+
+        case = InstallTests("test_install_needs_a_server_and_a_token")
+        result = unittest.TestResult()
+        with mock.patch.object(agent_program, "cmd_uninstall", side_effect=observe_home):
+            case.run(result)
+        self.assertTrue(result.wasSuccessful(), result.errors + result.failures)
+        self.assertEqual(observed, [(case.home, True)])
+        self.assertFalse(case.home.exists())
+
+
 class SystemdProbeTests(unittest.TestCase):
     def _ok(self, returncode=0):
         return mock.Mock(returncode=returncode)
@@ -1104,16 +1138,16 @@ class DaemonTests(unittest.TestCase):
 class MessagePoolTests(unittest.TestCase):
     """The pool itself: bounded workers, daemon threads, clean shutdown."""
 
-    def _pool_threads(self):
-        return [t for t in threading.enumerate()
-                if t.name.startswith("tmuxweb-agent-msg")]
+    def _pool_threads(self, pool):
+        # Another connection can still be draining its in-flight message.
+        return [thread for thread in pool._threads if thread.is_alive()]
 
-    def _wait_for_no_pool_threads(self, timeout=5.0):
+    def _wait_for_no_pool_threads(self, pool, timeout=5.0):
         deadline = time.monotonic() + timeout
-        remaining = self._pool_threads()
+        remaining = self._pool_threads(pool)
         while remaining and time.monotonic() < deadline:
             time.sleep(0.05)
-            remaining = self._pool_threads()
+            remaining = self._pool_threads(pool)
         return remaining
 
     def test_pool_runs_at_most_max_workers(self):
@@ -1127,7 +1161,7 @@ class MessagePoolTests(unittest.TestCase):
             for index in range(10):
                 self.assertTrue(pool.submit(index))
             time.sleep(0.3)
-            self.assertEqual(len(self._pool_threads()),
+            self.assertEqual(len(self._pool_threads(pool)),
                              agent_program._MESSAGE_MAX_WORKERS)
             deadline = time.monotonic() + 5
             while len(done) < 10 and time.monotonic() < deadline:
@@ -1135,7 +1169,7 @@ class MessagePoolTests(unittest.TestCase):
             self.assertEqual(sorted(done), list(range(10)))
         finally:
             pool.shutdown()
-        self.assertEqual(self._wait_for_no_pool_threads(), [])
+        self.assertEqual(self._wait_for_no_pool_threads(pool), [])
 
     def test_a_failing_task_does_not_kill_the_pool(self):
         done = []
@@ -1153,10 +1187,10 @@ class MessagePoolTests(unittest.TestCase):
             while "ok" not in done and time.monotonic() < deadline:
                 time.sleep(0.05)
             self.assertEqual(done, ["ok"])
-            self.assertEqual(len(self._pool_threads()), 2)
+            self.assertEqual(len(self._pool_threads(pool)), 2)
         finally:
             pool.shutdown()
-        self.assertEqual(self._wait_for_no_pool_threads(), [])
+        self.assertEqual(self._wait_for_no_pool_threads(pool), [])
 
     def test_shutdown_drops_queued_work(self):
         # Two workers, ten short tasks, shutdown at once: only the tasks
@@ -1177,7 +1211,7 @@ class MessagePoolTests(unittest.TestCase):
             self.assertLess(len(done), 10)
         finally:
             pool.shutdown()
-        self.assertEqual(self._wait_for_no_pool_threads(), [])
+        self.assertEqual(self._wait_for_no_pool_threads(pool), [])
 
 
 class ConcurrentDaemonTests(unittest.TestCase):

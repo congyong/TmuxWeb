@@ -193,7 +193,11 @@
       if (options.onError) options.onError(error.message);
       return;
     }
-    const target = info.path || path;
+    openResolved(info, query, options);
+  }
+
+  function openResolved(info, fallbackPath, options) {
+    const target = info.path || fallbackPath;
     if (!info.exists) { if (options.onMissing) options.onMissing(target); return; }
     if (info.kind === 'dir') { if (options.onDir) options.onDir(target); return; }
     if (TEXT_EXT.test(target)) {
@@ -230,19 +234,17 @@
       if (!button || !card.__target) return;
       event.preventDefault();
       event.stopPropagation();
-      const {path, pane, options, href, exists, previewable} = card.__target;
+      const {info, path, pane, options} = card.__target;
       if (button.dataset.plinkAct === 'download') {
+        if (!info.exists || info.kind === 'dir') return;
         const href = downloadHref(pane, path);
         const name = path.split('/').filter(Boolean).pop() || '文件';
         if (window.TmuxDownload) window.TmuxDownload.maybe(href, {name});
         else { const link = document.createElement('a'); link.href = href; link.download = ''; document.body.appendChild(link); link.click(); link.remove(); }
-      } else if (exists) {
-        if (previewable && options.onPreview) options.onPreview(path);
-        else if (options.onMd && /\.(md|markdown|mdx)$/i.test(path)) options.onMd(path);
-        else if (options.onFile) options.onFile(path);
+      } else {
+        openResolved(info, path, options);
       }
       hideCard();
-      void href;
     });
     document.body.appendChild(card);
     return card;
@@ -292,8 +294,8 @@
     if (card && !card.hidden && card.__link !== link) return;
     const panel = ensureCard();
     panel.__link = link;
-    panel.__target = {path: info.path || query, pane, options, exists: info.exists,
-      previewable: TEXT_EXT.test(info.path || query)};
+    panel.__target = {info, path: info.path || query, pane, options};
+    panel.querySelector('[data-plink-act="download"]').hidden = !info.exists || info.kind === 'dir';
     panel.querySelector('.plink-card-name').textContent = info.name || path;
     // 在子目录里搜到的（agent 常报相对它自己子目录的路径）要说清楚，别让人以为路径就是原样
     const foundIn = info.via === 'search' && info.relative ? `子目录 · ${info.relative}` : '';

@@ -49,12 +49,19 @@ class KimiForms(unittest.TestCase):
 
     @unittest.skipUnless(sys.platform.startswith("linux") and shutil.which("tmux"),"requires Linux tmux")
     def test_private_tmux_with_stdio_peer(self):
+        self.check_stdio_peer([])
+
+    @unittest.skipUnless(sys.platform.startswith("linux") and shutil.which("tmux"),"requires Linux tmux")
+    def test_private_tmux_requests_native_auto_mode(self):
+        self.check_stdio_peer(["--auto"])
+
+    def check_stdio_peer(self, launch_args):
         with tempfile.TemporaryDirectory(dir="/tmp",prefix="kacp-") as directory:
             root=Path(directory)
             sock=root/"tmux.sock"
             cmd=["tmux","-S",str(sock),"-f","/dev/null"]
             peer=Path(__file__).parent/"fixtures/kimi_acp_peer.py"
-            launch=shlex.join([sys.executable,kimi_acp.__file__,str(peer.resolve())])
+            launch=shlex.join([sys.executable,kimi_acp.__file__,str(peer.resolve()), *launch_args])
             with patch.dict(os.environ,{"HOME":directory}):
                 pane,pid=subprocess.check_output(cmd+["new-session","-d","-P","-F","#{pane_id} #{pane_pid}",
                     "-c",directory,launch],text=True).split()
@@ -66,6 +73,7 @@ class KimiForms(unittest.TestCase):
                             time.sleep(.04)
                         self.fail("timed out waiting for isolated ACP peer")
                     until(lambda:kimi_acp.query(pid,pane).get("session"))
+                    self.assertEqual((root/"auto-selected").exists(), bool(launch_args))
                     text="hello\nworld"
                     session=kimi_acp.query(pid,pane,{"binding":True})["session"]
                     handoff={"session":session,"handoff":"b"*64,"text":text}

@@ -19,3 +19,7 @@ class Layout:
     summary: str = ""
     caret_bound: bool = False
     blocking_reason: str = ""
+    # Enter on the focused row answers the prompt, so Chat may offer to submit it.
+    confirmable: bool = False
+    # Index of a trailing Submit/Next row that a multi-select answer is confirmed on.
+    submit: int | None = None

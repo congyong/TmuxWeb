@@ -88,6 +88,8 @@ class Menu:
     caret_bound: bool
     unavailable: str
     blocking_reason: str = ""
+    confirmable: bool = False
+    submit: int | None = None
 
     @property
     def guardable(self):
@@ -108,8 +110,11 @@ class Menu:
         if self.guardable:
             result["navigation"] = {"identity": self.identity, "snapshot": snapshot or self.snapshot,
                                     "state": self.snapshot, "checked": self.checked, "locked": self.locked}
-            if self.blocking_reason == "kimi_cache_expiry":
+            # The field keeps its first name on the wire: hosts and child nodes exchange it.
+            if self.confirmable:
                 result["navigation"]["confirm_cache"] = True
+            if self.submit is not None:
+                result["navigation"]["submit"] = self.submit
         else:
             result["position_unavailable"] = self.unavailable
         return result
@@ -172,8 +177,11 @@ def from_evidence(evidence, allow_navigation):
         return notice
     notice.update(revision="position-" + nav["identity"],
                   navigation={k: nav[k] for k in ("identity", "snapshot", "state", "checked", "locked")})
-    if nav.get("confirm_cache") is True and notice.get("blocking_reason") == "kimi_cache_expiry":
+    if nav.get("confirm_cache") is True:
         notice["navigation"]["confirm_cache"] = True
+        submit = nav.get("submit")
+        if checked is not None and type(submit) is int and submit in locked:
+            notice["navigation"]["submit"] = submit
     return notice
 
 
@@ -204,9 +212,13 @@ def inspect(frame, pane_id, pid, provider, *, owner=False):
     if any(BIDI_FORMAT.search(row) or re.search(r"[\x00-\x1f\x7f-\x9f]", row) for row in plain):
         return None
     parsed = None
+    caret_flag = meta[6]
     adapter = SCREEN_ADAPTERS.get(provider)
-    if adapter and (meta[6] == "0" or provider == "hermes"):
+    # Claude shows the caret while its free-text answer row is focused; the dialog is still the same one.
+    if adapter and (meta[6] == "0" or provider in ("hermes", "claude")):
         parsed = adapter.parse(rows, plain)
+        if parsed and provider == "claude":
+            caret_flag = "0"  # moving onto or off the free-text row must not look like another dialog
     if not parsed and meta[6] == "1":
         parsed = _generic(meta, rows, plain, pane_id, pid, y)
     if not parsed:
@@ -217,7 +229,7 @@ def inspect(frame, pane_id, pid, provider, *, owner=False):
         return None
     if owner and not runtime:
         runtime = runtime_identity.foreground_stamp(pid)
-    identity = digest([*meta[:4], *meta[6:], parsed.title, labels, parsed.context, parsed.locked, parsed.summary, runtime])
+    identity = digest([*meta[:4], caret_flag, *meta[7:], parsed.title, labels, parsed.context, parsed.locked, parsed.summary, runtime])
     guards = tuple((i, plain[i]) for i in parsed.anchor_rows)
     # tmux 3.x searches the viewport from its first row. When a copied or older
     # identical marker shadows the live one, retain the options as read-only.
@@ -230,7 +242,8 @@ def inspect(frame, pane_id, pid, provider, *, owner=False):
     elif any(re.search(pattern, row) for idx, pattern in probes for row in plain[:idx]):
         unavailable = "overlapping_menu"
     return Menu(lines[0], parsed.title, labels, parsed.selected, parsed.checked, parsed.locked, identity,
-                parsed.guard_row, parsed.pattern, guards, [value[:400] for value in parsed.descriptions], parsed.summary, parsed.caret_bound, unavailable, parsed.blocking_reason)
+                parsed.guard_row, parsed.pattern, guards, [value[:400] for value in parsed.descriptions], parsed.summary, parsed.caret_bound, unavailable, parsed.blocking_reason,
+                parsed.confirmable, parsed.submit)
 
 
 def sample(capture, pane_id, pid, provider, *, owner):
@@ -291,7 +304,7 @@ def guarded_key_args(menu, key):
     """tmux evaluates these metadata/visible-row predicates in the same command queue as send-keys."""
     if not menu.guardable:
         raise Changed("当前画面仅供查看，请在终端选择")
-    if key not in ("Up", "Down", "Space") and not (key == "Enter" and menu.blocking_reason == "kimi_cache_expiry"):
+    if key not in ("Up", "Down", "Space") and not (key == "Enter" and menu.confirmable):
         raise ValueError("unsupported navigation key")
     fields = ("pane_id", "pane_pid", "pane_width", "pane_height", "cursor_x", "cursor_y", "cursor_flag",
               "pane_in_mode", "pane_current_command", "pid")
@@ -314,8 +327,8 @@ def reconcile(read, send, snapshot, target, checked, validate=None, budget=6.0, 
     menu = read()
     if not menu or not menu.guardable or not (validate(menu.snapshot, snapshot) if validate else menu.snapshot == snapshot):
         raise Changed("选项已变化，请按当前画面重新选择")
-    if confirm_cache and (menu.blocking_reason != "kimi_cache_expiry" or target is None):
-        raise Changed("只有当前 Kimi 缓存提示可以在 Chat 确认")
+    if confirm_cache and (not menu.confirmable or (target is None and menu.submit is None)):
+        raise Changed("这个菜单需要在终端确认")
     if (target is None) == (checked is None):
         raise ValueError("请选择一个定位目标或一组勾选项")
     if target is not None:
@@ -330,8 +343,12 @@ def reconcile(read, send, snapshot, target, checked, validate=None, budget=6.0, 
         if checked is not None:
             pending = [i for i,v in enumerate(checked) if v != menu.checked[i]]
             if not pending:
-                break
-            dest = min(pending, key=lambda i: (abs(i-menu.selected), i))
+                # A multi-select answer is confirmed on the row below its options.
+                if not confirm_cache or menu.selected == menu.submit:
+                    break
+                dest = menu.submit
+            else:
+                dest = min(pending, key=lambda i: (abs(i-menu.selected), i))
         if menu.selected == dest and checked is None:
             break
         if steps >= 40 or time.monotonic() >= deadline:
@@ -373,8 +390,9 @@ def reconcile(read, send, snapshot, target, checked, validate=None, budget=6.0, 
             time.sleep(.035)
     if confirm_cache:
         current = read()
-        if not current or current.snapshot != menu.snapshot or not current.guardable or current.blocking_reason != "kimi_cache_expiry":
-            raise Changed("缓存提示已变化，请重新查看")
+        if (not current or current.snapshot != menu.snapshot or not current.guardable or not current.confirmable
+                or current.blocking_reason != menu.blocking_reason):
+            raise Changed("选项已变化，请重新查看")
         if not send(current, "Enter"):
             raise Changed("终端已变化，未提交选择")
     return menu, steps

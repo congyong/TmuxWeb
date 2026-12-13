@@ -1,0 +1,70 @@
+/* The console as a share visitor sees it: the same Chat and Terminal, without the owner's tools. */
+#share-bar{position:relative;z-index:3;grid-row:1;display:flex;flex-wrap:wrap;align-items:center;gap:6px 8px;min-width:0;
+  padding:6px max(12px,env(safe-area-inset-right)) 6px max(12px,env(safe-area-inset-left));border-bottom:1px solid var(--line);
+  background:color-mix(in srgb,var(--accent,#5b8def) 7%,var(--page));color:var(--muted);font-size:12px;line-height:1.3}
+.share-chip{display:inline-flex;align-items:center;gap:4px;min-height:24px;padding:2px 9px 2px 7px;border:1px solid var(--line);
+  border-radius:999px;background:var(--card);color:var(--ink);white-space:nowrap}
+.share-chip svg{width:14px;height:14px;flex:none;fill:none;stroke:currentColor;stroke-width:1.7;stroke-linecap:round;stroke-linejoin:round;opacity:.75}
+.share-badge{border-color:transparent;background:color-mix(in srgb,var(--accent,#5b8def) 18%,transparent);font-weight:600}
+.share-chips{display:inline-flex;flex-wrap:wrap;gap:6px;min-width:0}
+#share-link-state{display:inline-flex;align-items:center;gap:6px;min-height:24px;padding:2px 10px;border-radius:999px;
+  background:color-mix(in srgb,#d98a00 20%,transparent);color:var(--ink)}
+#share-bar [hidden]{display:none}
+#share-link-state::before{content:"";width:7px;height:7px;border-radius:50%;background:#d98a00;flex:none}
+#share-link-state[data-state="off"]{background:color-mix(in srgb,#c0392b 18%,transparent)}
+#share-link-state[data-state="off"]::before{background:#c0392b}
+#share-readonly{grid-row:3;padding:10px max(14px,env(safe-area-inset-right)) calc(10px + env(safe-area-inset-bottom)) max(14px,env(safe-area-inset-left));
+  border-top:1px solid var(--line);background:var(--page);color:var(--muted);font-size:12.5px;text-align:center}
+html[data-share] .app.terminal-view #share-readonly{display:none}
+/* One shared pane needs no pane list: the whole width goes to the conversation. */
+html[data-share="pane"] .app{grid-template-columns:minmax(0,1fr)!important}
+html[data-share="pane"] :is(#sidebar,#menu,#drawer-backdrop){display:none!important}
+html[data-share] .conversation > :is(#scroll,#terminal-mode){top:var(--share-bar-height,0px)}
+html[data-share] .conversation:has(> :is(#chat-search,#chat-read-retry):not([hidden])){grid-template-rows:auto auto auto auto minmax(0,1fr)}
+html[data-share] .conversation:has(> :is(#chat-search,#chat-read-retry):not([hidden])) > #chat-search{grid-row:2}
+html[data-share] .conversation:has(> :is(#chat-search,#chat-read-retry):not([hidden])) > #cs-outline{grid-row:3}
+html[data-share] .conversation:has(> :is(#chat-search,#chat-read-retry):not([hidden])) > #chat-read-retry{grid-row:4}
+html[data-share] .conversation:has(> :is(#chat-search,#chat-read-retry):not([hidden])) > #scroll{grid-row:5;top:auto}
+html[data-share] .app:is(.mobile-chat-compact,.mobile-composing) #share-bar{display:none}
+#share-bar button{min-height:28px;padding:2px 12px;border:1px solid var(--line-strong,var(--line));border-radius:999px;background:var(--card);color:var(--ink);font:inherit;cursor:pointer}
+#share-bar button:hover{border-color:var(--accent,#5b8def)}
+#share-bar button:focus-visible{outline:2px solid var(--accent,#5b8def);outline-offset:1px}
+#share-note{flex:1 1 6rem;min-width:0;overflow-wrap:anywhere}
+#share-note:empty{flex-basis:0}
+@media(max-width:760px){#share-bar{font-size:11.5px;gap:5px 6px}#share-bar button{min-height:32px}}
+/* Navigation to the owner's pages, and tools that reach beyond the shared pane or Bot. */
+html[data-share] .sidebar-toolbar a.icon-btn,
+html[data-share] #files-toggle,
+html[data-share] #inbox-button,
+html[data-share] #settings-open,
+html[data-share] #project-view,
+html[data-share] #project-actions,
+html[data-share] .host-add,
+html[data-share] .host-refresh,
+html[data-share] .recent,
+html[data-share] #route-switch,
+html[data-share] #grid-add,
+html[data-share] #fav-toggle,
+html[data-share] #agents-button,
+html[data-share] #share-button,
+html[data-share] #workspace-open-jump,
+html[data-share] #workspace-show-files,
+html[data-share] #attach,
+html[data-share] .cf-hint,
+html[data-share] #handoff-open,
+html[data-share] #task-recipient,
+html[data-share] #landing-create,
+html[data-share="pane"] #bot-view,
+html[data-share="pane"] #pane-close,
+html[data-share="bot"] #host-view,
+html.share-no-manage #pane-close,
+html.share-no-manage #bot-list .bot-plus,
+html.share-no-manage #bot-list .bot-chat-row button,
+html.share-no-terminal #terminal-mode-button,
+html.share-no-terminal #live-tail,
+html.share-no-models #model-pick-wrap,
+html.share-no-input.share-no-models .composer,
+html.share-no-input :is(#input,#send,#send-state,#uploads,#queue-strip,#input-complete,.composer-foot){display:none!important}
+html[data-share] .bot-manager-tools{display:none!important}
+html.share-no-input [data-msg-resend],
+html.share-no-manage #bot-submit{display:none!important}

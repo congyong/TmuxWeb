@@ -50,7 +50,7 @@ class FakeTmux(TmuxBackend):
         self.created = []
         self.auto_reply = None
 
-    def create_session(self, name, path="", command=None, create_dir=True, keep_open=True):
+    def create_session(self, name, path="", command=None, create_dir=True, keep_open=True, *, trust_agent=""):
         try:
             name = normalize_session_name(name)
         except ValueError as exc:
@@ -70,8 +70,7 @@ class FakeTmux(TmuxBackend):
         self.created_commands = getattr(self, "created_commands", [])
         self.created_commands.append((name, list(command) if command else []))
         self.created_shell = getattr(self, "created_shell", [])
-        self.created_shell.append(agent_catalog.with_keep_open(command) if (command and keep_open)
-                                  else (agent_catalog.render(command) if command else ""))
+        self.created_shell.append(agent_catalog.session_shell(command, keep_open, trust_agent, path) if command else "")
         pane = {"id": "%12", "pane_id": "%12", "target": "%s:0.0" % name, "session": name,
                 "window": "0", "window_name": "shell", "index": "0", "command": "zsh",
                 "title": "new session", "path": path or "/work/repo", "active": True}
@@ -447,6 +446,7 @@ class TmuxWebTests(unittest.TestCase):
             session_secret="test-secret",
             terminal_factory=self.terminals,
             share_db=":memory:", queue_db=":memory:", needs_you_inbox_db=":memory:",
+            calls_db=":memory:",
             remote_store=self.remote_store,
             remote_runner_factory=FakeSSHRunner,
         ))
@@ -458,6 +458,39 @@ class TmuxWebTests(unittest.TestCase):
     def login(self):
         response = self.client.post("/login", data={"password": "unit-test-admin-password"}, follow_redirects=False)
         self.assertEqual(response.status_code, 303)
+
+    def test_hibernation_assessment_checks_auth_and_current_node(self):
+        endpoint = "/api/panes/%251/hibernation"
+        self.assertIn(self.client.get(endpoint, follow_redirects=False).status_code, (401, 403))
+        self.login()
+        self.assertEqual(self.client.get("/api/panes/bad/hibernation").status_code, 404)
+        self.assertEqual(self.client.get("/api/panes/1234567890abcdef~%251/hibernation").status_code, 422)
+
+    def test_simultaneous_hibernation_checks_are_read_only(self):
+        from concurrent.futures import ThreadPoolExecutor
+        self.login()
+        self.tmux.panes[0].update(pane_pid="456", provider="codex", activity=1)
+        info = {"provider":"codex", "session_id":"thread-1234", "argv":["codex"], "pane_pid":"456"}
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "rollout.jsonl"
+            path.write_text(json.dumps({"type":"event_msg","payload":{"type":"task_complete"}})+"\n")
+            os.utime(path, (10, 10))
+            tx = dict(info, path=str(path))
+            with (patch.object(self.tmux, "_run", return_value="456 1"),
+                  patch.object(self.tmux, "pane_pid", return_value="456"),
+                  patch.object(self.tmux, "restart_info", return_value=info),
+                  patch.object(self.tmux, "transcript", return_value=tx),
+                  patch.object(self.tmux, "needs_input_many", return_value={"%4":{"waiting": True}}),
+                  patch.object(self.tmux, "restart_resume", side_effect=AssertionError("unexpected restart")),
+                  patch("tmux_web.local_process_table", return_value={}),
+                  self.client as client, ThreadPoolExecutor(max_workers=2) as pool):
+                for response in pool.map(client.get, ["/api/panes/%254/hibernation"] * 2):
+                    self.assertEqual(response.status_code, 200)
+                    verdict = response.json()
+                    self.assertEqual(verdict["status"], "blocked")
+                    self.assertIn("attached", verdict["reasons"])
+                    self.assertIn("waiting", verdict["reasons"])
+        self.assertEqual((self.tmux.sent, self.tmux.keys), ([], []))
 
     def console_surface(self, path="/"):
         """The console page plus the two versioned assets it loads.
@@ -1374,10 +1407,8 @@ class TmuxWebTests(unittest.TestCase):
         # closeConnections() takes a flag: pause keeps the canvas, everything else tears it down
         self.assertIn("function closeConnections(keepTerminal){", page)
         self.assertIn("if(!keepTerminal&&state.xterm){state.xterm.dispose();", page)
-        self.assertIn("state.livePaused=true;closeConnections(true);", page)
         # resuming re-attaches into the canvas that is already on screen, so there is no black gap
         self.assertIn("function connectTerminal(id,reuse){", page)
-        self.assertIn("if(state.mode==='terminal')connectTerminal(state.selected,true);", page)
         # the frozen screen is only cleared once the new attach actually sends something
         self.assertIn("let fresh=reused;", page)
         self.assertIn("if(fresh){fresh=false;", page)
@@ -1385,9 +1416,6 @@ class TmuxWebTests(unittest.TestCase):
         # one input binding per terminal: rebinding on every (re)connect doubled every keystroke
         self.assertIn("xterm.onData(data=>{const live=state.termWs;", page)
         self.assertNotIn("state.termDataSub", page)
-        # the paused label survives the ws close event and the progress ticker
-        self.assertIn("if(state.livePaused){$('status-dot').className='status-dot paused';$('status-text').textContent='已暂停实时刷新（点 ▶ 继续）';return;}", page)
-        self.assertIn(".status-dot.paused{background:var(--faint)}", page)
 
     def test_the_send_status_line_reports_failure_and_clears_after_a_retry(self):
         """The composer's status line is neutral by default, red on failure, and a retry must reset it."""
@@ -1431,7 +1459,7 @@ class TmuxWebTests(unittest.TestCase):
         page = self.console_surface()
         self.assertIn("function isTouch(){return matchMedia('(pointer:coarse)').matches", page)
         self.assertIn("function canAutoFocusComposer(){return !isMobile()&&!isTouch();}", page)
-        self.assertIn("if(state.mode==='chat'&&!relayView&&canAutoFocusComposer())input.focus();", page)
+        self.assertIn("if(!fromTab&&state.mode==='chat'&&!relayView&&canAutoFocusComposer())input.focus();", page)
         self.assertIn("if(mode==='chat'&&state.selected&&canAutoFocusComposer())input.focus();", page)
         self.assertNotIn("if(state.mode==='chat'&&!isMobile())input.focus();", page)
 
@@ -1456,10 +1484,10 @@ class TmuxWebTests(unittest.TestCase):
         """块顶栏的「复制 / 源码」按钮：图标没有宽高时 svg 是 300×150，会把文字顶出按钮。"""
         self.login()
         page = self.console_surface()
-        self.assertIn(".msg-copy .ico,.block-btn .ico{width:11px;height:11px;", page)
+        self.assertIn(".block-btn .ico{width:11px;height:11px;", page)
         self.assertIn(".msg-copy,.block-btn{display:inline-flex;align-items:center}", page)
         # 文字单独一层：复制成功只换字，不会把图标删掉
-        self.assertEqual(page.count('<span class="btn-label">复制全部</span>'), 1)
+        self.assertIn(".msg-actions .msg-copy::before", page)
         self.assertIn('<span class="btn-label">复制</span>', page)
         self.assertIn("const label=button.querySelector('.btn-label')||button;", page)
         self.assertIn("label.textContent=ok?'已复制':'复制失败';", page)
@@ -1471,15 +1499,15 @@ class TmuxWebTests(unittest.TestCase):
         # The shared bubble template keeps the action row inside the message body.
         self.assertIn('<div class="assistant-body">${text??markdown(message.text)}${copy}</div>', page)
         self.assertNotIn('class="assistant-wrap"', page)
-        self.assertIn(".assistant-body>.msg-actions{margin-top:12px;padding-top:8px;border-top:1px solid var(--line)}", page)
+        self.assertIn(".assistant-body>.msg-actions{margin-top:8px;justify-content:flex-start}", page)
         # 气泡自己限制宽度并裁掉溢出（fit-content 不会再被宽内容撑大）
         self.assertIn(".assistant-body{width:fit-content;max-width:min(92%,820px);min-width:0;overflow-x:clip;", page)
         self.assertIn(".block-wrap{position:relative;margin:10px 0;border:1px solid var(--line);border-radius:10px;overflow:hidden;background:var(--surface2);max-width:100%;min-width:0}", page)
         self.assertIn(".table-holder{padding:8px 10px;overflow:auto;max-width:100%;", page)
         self.assertIn(".assistant-body .table-holder table{display:table;width:max-content;min-width:100%;max-width:none;", page)
         # 触屏没有悬停：复制行常显（0.45 的透明度在手机上像"没有了"）
-        self.assertIn(".msg-actions{display:flex;align-items:center;gap:6px;margin-top:8px;justify-content:flex-end;opacity:.62;", page)
-        self.assertIn("@media (hover:none){.msg-actions{opacity:1}}", page)
+        self.assertIn(".msg-actions{display:flex;align-items:center;gap:6px;", page)
+        self.assertIn(".msg-actions .msg-copy {min-height:44px;min-width:44px}", page)
 
 
     def test_an_agent_pane_does_not_fall_back_to_its_screen(self):
@@ -1502,11 +1530,12 @@ class TmuxWebTests(unittest.TestCase):
         guest = TestClient(self.client.app)
         share_page = guest.get("/share/share001")
         self.assertEqual(share_page.status_code, 200)
-        self.assertIn('/share-assets/marked.esm.js', share_page.text)
-        self.assertIn('marked.parse', share_page.text)
-        self.assertIn('.markdown table', share_page.text)
+        # Locked: only the password form, none of the console.
+        self.assertIn('分享密码', share_page.text)
+        self.assertNotIn('console-app.js', share_page.text)
+        self.assertEqual(guest.get("/share/share001/c/api/hosts").status_code, 401)
         self.assertEqual(guest.get('/share-assets/marked.esm.js').status_code, 200)
-        self.assertEqual(guest.get('/assets/marked.esm.js').status_code, 401)
+        self.assertEqual(guest.get('/assets/marked.esm.js').status_code, 200)
         self.assertEqual(guest.get("/share/share001/api/transcript").status_code, 401)
         self.assertEqual(guest.post("/share/share001/login", data={"password": "wrong"}).status_code, 401)
         login = guest.post("/share/share001/login", data={"password": "guest-pass"}, follow_redirects=False)
@@ -1542,7 +1571,8 @@ class TmuxWebTests(unittest.TestCase):
         guest = TestClient(self.client.app)
         page = guest.get("/share/frozen")
         self.assertEqual(page.status_code, 200)
-        self.assertIn("allowInput=false", page.text)
+        self.assertIn('"grants": ["chat"]', page.text)
+        self.assertIn("console-app.js", page.text)
         self.assertEqual(guest.get("/share/frozen/api/transcript").status_code, 200)
 
         sent = guest.post("/share/frozen/api/input", json={"text": "hi"})
@@ -1564,7 +1594,7 @@ class TmuxWebTests(unittest.TestCase):
         }).json()
         self.assertTrue(writable["allow_input"])
         page = guest.get("/share/chatty")
-        self.assertIn("allowInput=true", page.text)
+        self.assertIn('"grants": ["chat", "input"]', page.text)
         self.assertEqual(guest.post("/share/chatty/api/input", json={"text": "hi"}).status_code, 200)
         self.assertTrue(self.tmux.sent)
 
@@ -1772,7 +1802,7 @@ class TmuxWebTests(unittest.TestCase):
         self.assertIn("connectTranscript", page)
         self.assertIn("marked.parse", page)
         self.assertIn('id="fullscreen"', page)
-        self.assertIn('<main class="main" id="main">', page)
+        self.assertRegex(page, r'<main\b(?=[^>]*\bid="main")(?=[^>]*\bdata-chat-empty\b)[^>]*>')
         self.assertIn("requestFullscreen", page)
         self.assertIn('id="sidebar-close"', page)
         self.assertIn('id="drawer-backdrop"', page)
@@ -1793,8 +1823,8 @@ class TmuxWebTests(unittest.TestCase):
         self.assertIn("refreshTranscript(id,{force=false,refresh=false}", page)
         self.assertIn("state.selected!==id||state.mode!=='chat'", page)
         self.assertIn("/api/hosts'", page)
-        for marker in ('id="live-toggle"', "CAPTURE_PAINT_MS", "CAPTURE_MAX_LINES", "pushTerminal",
-                       "TERM_BACKLOG_MAX", "queueCapture", "pauseLive", "resumeLive"):
+        for marker in ("CAPTURE_PAINT_MS", "CAPTURE_MAX_LINES", "pushTerminal",
+                       "TERM_BACKLOG_MAX", "queueCapture"):
             self.assertIn(marker, page)
         self.assertIn("treeDetails", page)
         self.assertIn("treeOpen:new Set()", page)
@@ -2151,14 +2181,15 @@ class TmuxWebTests(unittest.TestCase):
         client.post("/login", data={"password": "unit-test-admin-password"}, follow_redirects=False)
         return client
 
-    def test_double_clicking_the_chat_title_names_the_pane(self):
-        """The chat name in the topbar is editable: dblclick opens the rename dialog."""
+    def test_the_chat_title_names_its_displayed_pane(self):
+        """The title is a keyboard-accessible rename control bound to its displayed pane."""
         client = self.isolated_console()
         page = client.get("/").text
         self.assertIn('id="selected-title"', page)
         app = client.get("/assets/console-app.js").text
         self.assertIn("wireChatNameRename();", app)
-        self.assertIn("title.addEventListener('dblclick'", app)
+        self.assertIn("title.addEventListener('click'", app)
+        self.assertIn("const id=title.dataset.pane", app)
         self.assertIn("/name`", app)
         self.assertIn("pane.custom_name", app)
         css = client.get("/assets/console.css").text
@@ -2231,7 +2262,8 @@ class TmuxWebTests(unittest.TestCase):
         module = self.client.get("/assets/chat-search.js").text
         for marker in ("createTreeWalker", "MutationObserver", "new Highlight(", "'f'"):
             self.assertIn(marker, module)
-        self.assertNotIn("replaceChild", module)
+        # The outline replaces its own list children; search must not replace transcript text nodes.
+        self.assertNotRegex(module, r"\.replaceChild\s*\(")
         app = self.client.get("/assets/console-app.js").text
         self.assertIn("TmuxChatSearch.mount()", app)
         self.assertIn("searchBtn=$('chat-search-button')", app)
@@ -2333,14 +2365,12 @@ class TmuxWebTests(unittest.TestCase):
         self.assertNotIn("http://10.0.2.12:8787", urls)
         self.assertIn("http://10.20.0.10:8787", urls, "真实局域网地址不能被误杀")
 
-    def test_the_pause_button_is_hidden_until_the_pref_turns_it_on(self):
-        html = (Path(__file__).resolve().parent.parent / "web" / "index.html").read_text()
-        self.assertIn('id="live-toggle" hidden', html, "暂停按钮默认该藏起来")
-        app = (Path(__file__).resolve().parent.parent / "web" / "assets" / "console-app.js").read_text()
-        self.assertIn("applyPauseButton", app)
-        # .share-btn 是 display:inline-grid，光有 hidden 属性压不住，按钮会照旧显示
-        base = (Path(__file__).resolve().parent.parent / "web" / "assets" / "console-base.css").read_text()
-        self.assertIn(".share-btn[hidden]", base)
+    def test_the_pause_button_is_gone(self):
+        self.login()
+        page = self.console_surface("/?pane=%254")
+        for gone in ("live-toggle", "livePaused", "暂停实时刷新", "pause_button"):
+            self.assertNotIn(gone, page)
+        self.assertEqual(self.client.put("/api/prefs", json={"pause_button": "on"}).status_code, 400)
 
     def test_sidebar_search_reaches_later_panes_and_matches_only_in_chat(self):
         self.login()
@@ -2443,7 +2473,7 @@ class TmuxWebTests(unittest.TestCase):
         # it must not write state.treeOpen, or clearing would lose the user's
         # manual expand/collapse state
         self.assertIn("forceOpen=false", app)
-        self.assertIn(",searching);}).join('');", app)
+        self.assertIn("const hostOpen=searching||state.treeOpen.has(host.id);", app)
         base = (Path(__file__).resolve().parent.parent / "web" / "assets" / "console-base.css").read_text()
         self.assertIn(".tree-tools-label{flex:none", base, "标签固定宽度，输入框才能吃掉标题行剩余空间")
         self.assertNotIn(".tree-tools-label{flex:1", base)
@@ -2476,13 +2506,6 @@ class TmuxWebTests(unittest.TestCase):
             prefs = self.client.get("/api/prefs").json()["prefs"]
             self.assertEqual((prefs["manual_inspect"], prefs["prompt_card"]), (value, "off"))
         self.assertEqual(self.client.put("/api/prefs", json={"manual_inspect": "maybe"}).status_code, 400)
-
-    def test_the_pause_button_preference_is_accepted(self):
-        self.login()
-        response = self.client.put("/api/prefs", json={"pause_button": "on"})
-        self.assertEqual(response.status_code, 200, response.text)
-        self.assertEqual(response.json()["prefs"]["pause_button"], "on")
-        self.assertEqual(self.client.put("/api/prefs", json={"pause_button": "maybe"}).status_code, 400)
 
     def test_input_completion_borrows_open_webui_at_and_slash_without_rich_text(self):
         """Borrowed from Open WebUI MessageInput.svelte (3164 lines, 0.13.3):
@@ -2545,10 +2568,10 @@ class TmuxWebTests(unittest.TestCase):
         self.assertEqual(response.status_code, 422)
 
     def test_choosing_a_pane_closes_the_drawer_with_its_scrim(self):
-        """手机上那层灰色遮罩 = .drawer-backdrop.show 没被清掉；选 pane 必须整块收掉。"""
-        html = (Path(__file__).resolve().parent.parent / "web" / "assets" / "console-app.js").read_text()
-        # 选 pane 时曾经只摘了 open、留下 .drawer-backdrop.show —— 手机上就是一层灰罩
-        self.assertNotIn("$('sidebar').classList.remove('open');}", html)
+        """The mobile scrim follows the drawer's open state, including after a pane switch."""
+        assets = Path(__file__).resolve().parent.parent / "web" / "assets"
+        html = (assets / "console-app.js").read_text()
+        self.assertIn(".sidebar.open ~ .drawer-backdrop", (assets / "console-base.css").read_text())
         self.assertIn("closeSidebar();}", html)
 
     def test_the_sidebar_always_opens_on_the_session_list(self):
@@ -2984,8 +3007,8 @@ class TmuxWebTests(unittest.TestCase):
 
         # 控制台的浏览器/PWA 标题
         # 标题优先用「最近 / 收藏」里的名字（钉子区的 #6），没有才用 pane 标题
-        self.assertIn("const shownTitle=p.custom_name||customName||p.title||p.target;", page)
-        self.assertIn("document.title=p.number?`${paneLabel(p)} · ${shownTitle} · Tmux Chat`", page)
+        self.assertIn("const shown=paneDisplayName(pane)||pane.target||pane.id;", page)
+        self.assertIn("document.title=pane.number?`${paneLabel(pane)} · ${shown} · Tmux Chat`", page)
 
         # 多窗口：只有一个窗口或最大化时窗口标题带 #N，删空回到「多窗口」
         grid = self.client.get("/grid").text
@@ -3518,6 +3541,37 @@ class TmuxWebTests(unittest.TestCase):
             self.assertEqual(self.client.post("/api/sessions", json={"name":"bad","agent":"claude",
                              "structured_chat":True,"agent_args":"--resume"}).status_code, 422)
 
+    def test_harness_launch_permission_is_explicit_and_scoped(self):
+        self.login()
+        flags = {"kimi":"--auto", "hermes":"--yolo", "codex":"--dangerously-bypass-approvals-and-sandbox",
+                 "claude":"--dangerously-skip-permissions"}
+        installed = [{"name":key, "label":key, "path":"/fixture/"+key} for key in flags]
+        with mock.patch.object(agent_catalog, "probe_local", return_value=installed), tempfile.TemporaryDirectory() as folder:
+            for key, flag in flags.items():
+                payload = dict(name="launch-"+key, agent=key, full_access=True, trust_workspace=True, path=folder)
+                response = self.client.post("/api/sessions", json=payload)
+                self.assertEqual(response.status_code, 201, response.text)
+                self.assertEqual(self.tmux.created_commands[-1][1],
+                                 ["/fixture/"+key, *(["--no-daemon"] if key == "codex" else []), flag])
+                if key != "hermes":
+                    self.assertIn("launch_trust.py", self.tmux.created_shell[-1])
+            manual = self.client.post("/api/sessions", json=dict(name="manual", agent="kimi", full_access=False, agent_args="--yolo"))
+            self.assertEqual(manual.status_code, 201, manual.text)
+            self.assertEqual(self.tmux.created_commands[-1][1], ["/fixture/kimi", "--yolo"])
+            codex = self.client.post("/api/sessions", json=dict(name="custom", agent="codex", full_access=True,
+                                                               agent_args="--no-daemon --model fixture"))
+            self.assertEqual(codex.status_code, 201, codex.text)
+            command = self.tmux.created_commands[-1][1]
+            self.assertEqual(command.count("--no-daemon"), 1)
+            self.assertIn(flags["codex"], command)
+            self.assertEqual(command[-2:], ["--model", "fixture"])
+            for invalid in (dict(agent="kimi", full_access=True, agent_args="--yolo"),
+                            dict(agent="", full_access=True), dict(agent="kimi", full_access="false"),
+                            dict(agent="codex", trust_workspace=True),
+                            dict(agent="codex", path=folder, agent_args="-C /other", trust_workspace=True)):
+                response = self.client.post("/api/sessions", json=dict(name="bad", **invalid))
+                self.assertEqual(response.status_code, 422, response.text)
+
     def test_keep_open_can_be_turned_off(self):
         self.login()
         installed = [{"name": "codex", "label": "Codex", "path": "/usr/bin/codex"}]
@@ -3670,6 +3724,89 @@ class TmuxWebTests(unittest.TestCase):
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json()["command"], "/model opus")
         self.assertEqual(sent[0][:3], ("%4", "/model opus", True))
+
+    def switching(self, provider, screens, body, transcript_model=""):
+        """Switch on a pane whose screen shows ``screens`` in turn; returns (response, sent, keys)."""
+        self.login()
+        self.tmux.panes[0].update({"command": provider, "provider": provider, "pane_pid": "77"})
+        self.tmux.transcript = lambda pane_id, limit=1, pane=None: {
+            "provider": provider, "messages": [], "model": transcript_model}
+        sent, keys, shown = [], [], list(screens)
+        self.tmux.send = lambda pane_id, text, submit=True, pane=None: sent.append(text)
+        self.tmux.send_key = lambda pane_id, key, pane=None: keys.append(key)
+        self.tmux.capture = lambda pane_id, history=500, pane=None, **_: shown.pop(0) if len(shown) > 1 else shown[0]
+        with mock.patch.object(tmux_web.agent_models, "SWITCH_POLL", 0.01), \
+                mock.patch.object(tmux_web.agent_models, "configured_model", return_value={}):
+            response = self.client.post("/api/panes/%254/model", json=body)
+            listed = self.client.get("/api/panes/%254/models").json()
+        return response, sent, keys, listed
+
+    def test_a_switch_is_reported_only_when_the_cli_confirms_it(self):
+        was = "• Model changed to old medium for this session only\n› \n"
+        response, sent, keys, listed = self.switching(
+            "codex", [was, was, was + "• Model changed to gpt-new high for this session only\n› \n"],
+            {"model": "gpt-new", "effort": "high"}, "old")
+        self.assertEqual(sent, ["/model gpt-new --reasoning=high"])
+        self.assertEqual((response.json()["status"], response.json()["effort"], keys), ("applied", "high", []))
+        # The list now names the model the next reply will use, not the last reply's.
+        self.assertEqual((listed["current"], listed["current_effort"]), ("gpt-new", "high"))
+
+    def test_a_refused_switch_says_what_the_cli_said(self):
+        response, _, _, listed = self.switching(
+            "codex", ["› \n", "■ Model 'nope' is unavailable. Use /model to see available models.\n› \n"],
+            {"model": "nope"}, "old")
+        self.assertEqual(response.status_code, 409)
+        self.assertIn("Model 'nope' is unavailable.", response.json()["detail"])
+        self.assertEqual(listed["current"], "old")
+
+    def test_claude_switch_confirmation_is_answered(self):
+        ask = "  Switch model?\n  Your next response will be slower\n  ❯ 1. Yes, switch to Sonnet 5.5\n    2. No, go back\n  enter to confirm · esc to cancel\n"
+        done = "❯ /model sonnet\n  ⎿  Set model to Sonnet 5.5 and saved as your default for new sessions\n❯ \n"
+        response, sent, keys, listed = self.switching("claude", ["❯ \n", ask, ask, done], {"model": "sonnet"}, "claude-haiku-5-5")
+        self.assertEqual((sent, keys), (["/model sonnet"], ["Enter"]))
+        body = response.json()
+        self.assertEqual((body["status"], body["saved_default"]), ("applied", True))
+        self.assertEqual((listed["current"], listed["current_preset"]), ("sonnet", "sonnet"))
+
+    def test_an_unconfirmed_switch_stays_sent(self):
+        with mock.patch.object(tmux_web.agent_models, "SWITCH_READS", 3):
+            response, sent, keys, listed = self.switching("claude", ["❯ \n"], {"model": "opus"}, "claude-haiku-5-5")
+        self.assertEqual((response.json()["status"], sent, keys), ("sent", ["/model opus"], []))
+        self.assertEqual((listed["current"], listed["current_preset"]), ("claude-haiku-5-5", "haiku"))
+        self.assertEqual(self.client.post("/api/panes/%254/model", json={"model": "opus", "effort": "high"}).status_code, 422)
+
+    def test_current_model_before_the_first_reply(self):
+        """No transcript yet: the command line, then the CLI's saved default, name the model."""
+        self.login()
+        self.tmux.panes[0].update({"command": "claude", "provider": "claude"})
+        self.tmux.transcript = lambda pane_id, limit=1, pane=None: {"provider": "claude", "messages": [], "model": ""}
+        models = tmux_web.agent_models
+        with mock.patch.object(models, "configured_model", return_value={"model": "claude-custom-9"}):
+            self.tmux.restart_info = lambda pane_id, pane=None: {"argv": ["claude", "--model", "haiku"]}
+            body = self.client.get("/api/panes/%254/models").json()
+            self.assertEqual((body["current"], body["current_preset"], body["presets"][0]), ("haiku", "haiku", "opus"))
+            self.tmux.restart_info = lambda pane_id, pane=None: {"argv": ["claude"]}
+            body = self.client.get("/api/panes/%254/models").json()
+            # a model outside the short names is listed too, so the menu can show it as current
+            self.assertEqual((body["current"], body["current_preset"], body["presets"][0]), ("claude-custom-9", "claude-custom-9", "claude-custom-9"))
+        with tempfile.TemporaryDirectory() as home:
+            (Path(home) / ".codex").mkdir()
+            (Path(home) / ".codex/config.toml").write_text('model = "gpt-x"\nmodel_reasoning_effort = "high"\n[other]\nmodel = "no"\n')
+            (Path(home) / ".codex/models_cache.json").write_text(json.dumps({"models": [
+                {"slug": "gpt-x", "visibility": "list", "supported_reasoning_levels": [{"effort": "low"}, {"effort": "high"}, {"effort": "BAD LEVEL"}]},
+                {"slug": "hidden", "visibility": "hide", "supported_reasoning_levels": [{"effort": "low"}]}]}))
+            self.assertEqual(models.configured_model("codex", home), {"model": "gpt-x", "effort": "high"})
+            self.assertEqual(models.configured_model("claude", home), {})
+            self.assertEqual(models.codex_efforts(Path(home) / ".codex/models_cache.json"), {"gpt-x": ["low", "high"]})
+            self.assertEqual(models.codex_cache("", home), Path(home) / ".codex/models_cache.json")
+        self.assertEqual(models.launch_model("codex", ["codex", "-m", "gpt-y", "resume"]), "gpt-y")
+        self.assertEqual(models.launch_model("claude", ["claude", "--model=opus"]), "opus")
+        self.assertEqual(models.launch_model("claude", ["claude", "--model"]), "")
+        self.assertFalse(models.asks_to_confirm("codex", "Switch model?\n❯ 1. Yes, switch to X"))
+        with self.assertRaises(ValueError):
+            models.switch_command("codex", "", effort="high")
+        with self.assertRaises(ValueError):
+            models.switch_command("codex", "gpt-x", effort="high; rm")
 
     def test_kimi_only_opens_its_picker(self):
         self.login()
@@ -5555,9 +5692,16 @@ class TmuxWebTests(unittest.TestCase):
         for marker in ("window.TmuxRecents", "window.TmuxUpload", "window.TmuxPaths",
                        "window.TmuxPrompt", "window.TmuxDownload", "window.TmuxTransfer",
                        "window.TmuxSettings", "window.TmuxPanePreview", "window.TmuxFiles",
-                       "window.TmuxUploads", "window.TmuxMarkdownCjk", "FitAddon",
-                       "console.bundle: vendor/xterm/xterm.js"):
+                       "window.TmuxUploads", "window.TmuxMarkdownCjk"):
             self.assertIn(marker, bundle.text)
+        # The terminal library is not on Chat's critical path: its own file, fetched on demand.
+        self.assertNotIn("FitAddon", bundle.text)
+        terminal = self.client.get("/assets/terminal.bundle.js")
+        self.assertIn("console.bundle: vendor/xterm/xterm.js", terminal.text)
+        self.assertIn("FitAddon", terminal.text)
+        tag = "/assets/terminal.bundle.js?v=" + hashlib.sha1(terminal.content).hexdigest()[:12]
+        self.assertIn(tag, page)
+        self.assertEqual(self.client.get(tag).headers.get("cache-control"), "public, max-age=31536000, immutable")
         digest = hashlib.sha1(bundle.content).hexdigest()[:12]
         self.assertIn("/assets/console.bundle.js?v=" + digest, page)
         versioned = self.client.get("/assets/console.bundle.js?v=" + digest)
@@ -5617,7 +5761,7 @@ class TmuxWebTests(unittest.TestCase):
         self.assertIn("/assets/console.css?v=", page)
         self.assertNotIn('href="/assets/recents.css', page)
         self.assertNotIn('href="/assets/pane-preview.css', page)
-        self.assertIn('href="/assets/theme.css?v=1"', page)
+        self.assertIn('href="/assets/theme.css?v=2"', page)
         css = self.client.get("/assets/console.css")
         self.assertEqual(css.status_code, 200)
         self.assertIn("text/css", css.headers.get("content-type", ""))
@@ -5627,7 +5771,7 @@ class TmuxWebTests(unittest.TestCase):
                        "console.css: downloads.css", "console.css: video-cards.css",
                        "console.css: upload-cards.css", "console.css: image-viewer.css",
                        "console.css: pane-preview.css",
-                       ".assistant-body>.msg-actions{margin-top:12px;",
+                       ".assistant-body>.msg-actions{margin-top:8px;",
                        ".fullscreen-btn span{display:none}",
                        ".share-dialog{width:min(calc(100vw - 24px)"):
             self.assertIn(marker, css.text)
@@ -5858,7 +6002,6 @@ class TmuxWebTests(unittest.TestCase):
         self.assertIn("container.dataset.pathsBound='1';", page)
         self.assertIn("'pointerover',touch,true", page)
         self.assertNotIn("rewriteLocalLinks(host);enhancePaths(host);", page)
-        self.assertIn("onDir:path=>{openFiles(path);}", page)
         self.assertIn("onMd:path=>openMarkdownViewer(", page)
         self.assertIn('id="md-download"', page)
 
@@ -6369,6 +6512,7 @@ class BackgroundResendTests(unittest.IsolatedAsyncioTestCase):
         def __init__(self, visible):
             self.visible = list(visible)
             self.keys = []
+            self.first_key = threading.Event()
 
         def fingerprint_in_prompt(self, pane_id, fingerprint):
             value = self.visible.pop(0) if self.visible else False
@@ -6378,6 +6522,7 @@ class BackgroundResendTests(unittest.IsolatedAsyncioTestCase):
 
         def send_key(self, pane_id, key, pane=None):
             self.keys.append((pane_id, key))
+            self.first_key.set()
 
     def manager_for(self, transport, **kwargs):
         params = {"interval": 0.01, "time_limit": 30.0}
@@ -6438,12 +6583,11 @@ class BackgroundResendTests(unittest.IsolatedAsyncioTestCase):
         second = self.Transport([True] * 100)
         manager = self.manager_for(first)
         manager.start("%4", "first message")
-        await asyncio.sleep(0.05)
-        self.assertGreater(len(first.keys), 0)
+        self.assertTrue(await asyncio.to_thread(first.first_key.wait,5), "first task never sent its key")
         manager.bind(lambda pane_id: (second, pane_id))
         manager.start("%4", "second message")
         first_keys = len(first.keys)
-        await asyncio.sleep(0.05)
+        self.assertTrue(await asyncio.to_thread(second.first_key.wait,5), "replacement task never sent its key")
         self.assertEqual(len(first.keys), first_keys, "旧任务被顶掉后不能再按回车")
         self.assertGreater(len(second.keys), 0, "新任务继续重试")
         self.assertEqual(manager.status("%4")["status"], "retrying")

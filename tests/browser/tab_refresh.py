@@ -64,7 +64,7 @@ def main():
                 hosts = [local]
                 b.evaluate("localStorage.removeItem('tmuxweb.cache.hosts.v1')")
                 b.reload(wait_until="domcontentloaded")
-                expect(b.locator("#pane-count")).to_contain_text("1 panes")
+                expect(b.locator("#pane-count")).to_have_text("1 host · 1 pane")
                 expect(b.locator("#selected-number")).to_be_hidden()
                 hosts = [local, remote]
                 b.bring_to_front()

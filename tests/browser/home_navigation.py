@@ -96,7 +96,9 @@ def main():
                     opener.click()
                 expect(sidebar.locator("#project-view")).to_have_attribute("aria-pressed","true")
                 expect(group).to_be_visible()
-                expect(group.locator('button[data-pane="test-node~%100"]')).to_have_count(1)
+                if group.get_attribute("open") is None:
+                    group.locator(":scope > summary").click()
+                expect(group.locator('button[data-pane="test-node~%100"]')).to_be_visible()
                 expect(sidebar.locator('details[data-tree="test-node"]')).to_have_count(0)
                 if path != "/":
                     sidebar.locator("#pane-search").fill("other")

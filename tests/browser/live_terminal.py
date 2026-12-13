@@ -121,7 +121,7 @@ def main():
                 assert keys.evaluate("""el => el.closest('#live-tail-surface').firstElementChild.id === 'live-tail-text'""")
                 buttons = keys.get_by_role("button")
                 assert buttons.all_text_contents() == ["↑", "↓", "←", "→", "Tab", "Enter",
-                                                        "Esc", "Shift+Tab", "Space", "Ctrl+C", "Ctrl+D"]
+                                                        "Esc", "Shift+Tab", "Space", "Ctrl+C", "Ctrl+D", "Ctrl+S"]
                 assert keys.evaluate("""el => {
                     const box = el.getBoundingClientRect();
                     const buttons = [...el.querySelectorAll("button:not([hidden])")];
@@ -130,7 +130,7 @@ def main():
                         buttons.slice(0, 7).every(b => b.getBoundingClientRect().right <= box.right + 1);
                 }""")
                 assert not fixture.tmux.keys
-                expected_keys = ["Up", "Down", "Left", "Right", "Tab", "Enter", "Escape", "BTab", "Space", "C-c", "C-d"]
+                expected_keys = ["Up", "Down", "Left", "Right", "Tab", "Enter", "Escape", "BTab", "Space", "C-c", "C-d", "C-s"]
                 for button in buttons.all():
                     with page.expect_response(lambda r: r.url.endswith("/key") and r.ok):
                         button.tap() if width == 390 else button.click()

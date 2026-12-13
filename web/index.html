@@ -16,17 +16,38 @@
   <title>Tmux Chat</title>
   <link rel="stylesheet" href="/assets/xterm/xterm.css?v=2">
   <link rel="stylesheet" href="/assets/console.css?v=__CONSOLE_CSS_HASH__">
-<link rel="stylesheet" href="/assets/theme.css?v=1">
+<link rel="stylesheet" href="/assets/theme.css?v=2">
 <!-- ASSET_VERSION=1: every /assets/*.js|css below carries ?v=1, and the server
      answers versioned URLs with `Cache-Control: public, max-age=31536000,
      immutable`. Bump the version whenever any of these files changes, or
      browsers and the Cloudflare edge keep serving the old bytes. The console
      bundle carries its own content hash instead (?v=<sha1>). theme.js stays
      synchronous on purpose: it paints the theme before first paint. -->
-<script src="/assets/theme.js?v=1"></script>
+<script src="/assets/theme.js?v=2"></script>
   <link rel="stylesheet" href="/assets/sidebar-toolbar.css?v=__SIDEBAR_CSS_HASH__">
   <script defer src="/assets/sidebar-toolbar.js?v=__SIDEBAR_JS_HASH__"></script>
   <script defer src="/assets/console.bundle.js?v=__CONSOLE_BUNDLE_HASH__"></script>
+  <link rel="modulepreload" href="/assets/ansi_up.js?v=1">
+  <link rel="modulepreload" href="/assets/marked.esm.js?v=1">
+  <script>window.TMUX_TERMINAL_SRC="/assets/terminal.bundle.js?v=__TERMINAL_BUNDLE_HASH__";
+  // Ask for the session list and the opening chat while the scripts are still downloading;
+  // the console takes these answers over when it starts (see api() in console-app.js).
+  (()=>{
+    if(location.pathname!=='/')return;
+    const early=new Map();
+    const ask=url=>{const request=fetch(url);request.catch(()=>{});early.set(url,request);setTimeout(()=>early.delete(url),15000);};
+    window.TmuxEarly=url=>{const request=early.get(url);early.delete(url);return request;};
+    try{
+      const params=new URLSearchParams(location.search);
+      if(params.has('project')||params.has('relay'))return;
+      ask('/api/hosts');
+      const pane=(params.get('pane')||localStorage.getItem('tmux-last-pane')||'').trim();
+      const mode=params.get('mode')||localStorage.getItem('tmux-web-mode');
+      // With a saved copy the console only asks whether it changed; without one it needs the page of messages.
+      if(pane&&!pane.startsWith('dsh:')&&mode!=='terminal'&&!localStorage.getItem('tmuxweb.cache.tx.'+pane))
+        ask('/api/panes/'+encodeURIComponent(pane)+'/transcript?limit=300');
+    }catch{}
+  })();</script>
 </head>
 <body>
 <svg width="0" height="0" style="position:absolute" aria-hidden="true" focusable="false">
@@ -42,8 +63,6 @@
     <symbol id="i-refresh" viewBox="0 0 24 24"><path d="M20 12a8 8 0 1 1-2.4-5.7M20 4.2v4.4h-4.4"/></symbol>
     <symbol id="i-git" viewBox="0 0 24 24"><g fill="currentColor" stroke="none"><path d="M15 4.75a3.25 3.25 0 1 1 6.5 0 3.25 3.25 0 0 1-6.5 0ZM2.5 19.25a3.25 3.25 0 1 1 6.5 0 3.25 3.25 0 0 1-6.5 0Zm0-14.5a3.25 3.25 0 1 1 6.5 0 3.25 3.25 0 0 1-6.5 0ZM5.75 6.5a1.75 1.75 0 1 0-.001-3.501A1.75 1.75 0 0 0 5.75 6.5Zm0 14.5a1.75 1.75 0 1 0-.001-3.501A1.75 1.75 0 0 0 5.75 21Zm12.5-14.5a1.75 1.75 0 1 0-.001-3.501A1.75 1.75 0 0 0 18.25 6.5Z"/><path d="M5.75 16.75A.75.75 0 0 1 5 16V8a.75.75 0 0 1 1.5 0v8a.75.75 0 0 1-.75.75Z"/><path d="M17.5 8.75v-1H19v1a3.75 3.75 0 0 1-3.75 3.75h-7a1.75 1.75 0 0 0-1.75 1.75H5A3.25 3.25 0 0 1 8.25 11h7a2.25 2.25 0 0 0 2.25-2.25Z"/></g></symbol>
     <symbol id="i-chevron-left" viewBox="0 0 24 24"><path d="M14.5 6 8.5 12l6 6"/></symbol>
-    <symbol id="i-pause" viewBox="0 0 24 24"><rect x="8.2" y="6.5" width="2.6" height="11" rx="1"/><rect x="13.2" y="6.5" width="2.6" height="11" rx="1"/></symbol>
-  <symbol id="i-play" viewBox="0 0 24 24"><path d="M8.5 6.6 17 12l-8.5 5.4z"/></symbol>
   <symbol id="i-tree-open" viewBox="0 0 24 24"><path d="m7 6 5 4 5-4M7 13l5 4 5-4"></path></symbol>
   <symbol id="i-tree-close" viewBox="0 0 24 24"><path d="m7 11 5-4 5 4M7 18l5-4 5 4"></path></symbol>
   <symbol id="i-paste" viewBox="0 0 24 24"><rect x="6.4" y="4.6" width="11.2" height="15" rx="2"/><path d="M9.6 4.6V3.4h4.8v1.2M9.4 9.8h5.2M9.4 13h5.2M9.4 16.2h3.2"/></symbol>
@@ -187,6 +206,8 @@
   .relay-receipt{margin:6px 0;padding:9px 12px;border:1px dashed var(--green);border-radius:10px;background:var(--card)}
   #relay-receipts .relay-receipt{inline-size:fit-content;max-inline-size:min(100%,68ch);margin-inline-start:auto;padding:5px 9px}
   #relay-receipts .relay-receipt p{margin:3px 0}
+  .receipt-head{display:flex;align-items:baseline;justify-content:space-between;flex-wrap:wrap;gap:2px 10px}
+  .receipt-head time{color:var(--muted);font-size:11px;font-variant-numeric:tabular-nums}
   .receipt-route{color:var(--muted);font-weight:650;font-variant-numeric:tabular-nums}
   .receipt-route span:first-child{color:#24588a}
   .receipt-route span:last-child{color:#28633e}
@@ -304,8 +325,20 @@
     <!--SIDEBAR_FOOT-->
     <div class="side-resizer" id="side-resizer" title="拖动调整侧边栏宽度（双击恢复默认）"></div>
   </aside>
-  <main class="main" id="main">
-    <header class="topbar"><div class="topbar-lead"><button class="icon-btn sidebar-open" id="menu" title="展开侧边栏" aria-label="展开侧边栏"><svg class="ico"><use href="#i-menu"/></svg></button><div class="session"><div class="session-title"><span class="session-num" id="selected-number" hidden></span><span id="selected-title">选择一个会话</span></div><div class="session-sub" id="selected-sub">从左侧选择 tmux pane</div></div></div><div class="top-actions"><button class="route-btn" id="route-switch" title="下载线路：TS → 局域网 → CF（点子节点时也切换它的线路）" aria-label="下载线路">TS</button><div class="status"><span class="status-dot" id="status-dot"></span><span class="status-text" id="status-text">未连接</span></div><button class="share-btn icon-only" id="live-toggle" hidden title="暂停实时刷新" aria-label="暂停实时刷新" disabled><svg class="ico"><use href="#i-pause"/></svg></button><div class="mode-switch" role="group" aria-label="视图切换"><button class="mode-btn active" id="chat-mode" title="聊天视图" aria-label="聊天视图" aria-pressed="true"><svg class="ico"><use href="#i-chat"/></svg></button><button class="mode-btn" id="terminal-mode-button" title="终端视图" aria-label="终端视图" aria-pressed="false"><svg class="ico"><use href="#i-terminal"/></svg></button></div><button class="share-btn icon-only" id="grid-add" disabled title="加到多窗口" aria-label="加到多窗口"><svg class="ico"><use href="#i-grid"/></svg></button><button class="share-btn icon-only" id="fav-toggle" disabled title="收藏到主页" aria-label="收藏到主页" aria-pressed="false"><svg class="ico"><use href="#i-star"/></svg></button><button class="share-btn icon-only" id="pane-close" disabled title="关闭这个窗格" aria-label="关闭这个窗格"><svg class="ico"><use href="#i-trash"/></svg></button><button class="share-btn icon-only" id="chat-search-button" disabled title="在这段对话里找" aria-label="对话内搜索" aria-pressed="false"><svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="10.5" cy="10.5" r="6.2"/><path d="M15.2 15.2 20 20"/></svg></button><button class="share-btn icon-only" id="agents-button" disabled title="子 agent 调用" aria-label="子 agent 调用" aria-pressed="false"><svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><circle cx="6" cy="6" r="2.2"/><circle cx="6" cy="18" r="2.2"/><circle cx="18" cy="12" r="2.2"/><path d="M8.2 6.9 15.8 11M8.2 17.1 15.8 13"/></svg></button><button class="share-btn icon-only" id="share-button" disabled title="分享" aria-label="分享"><svg class="ico"><use href="#i-share"/></svg></button><button class="fullscreen-btn" id="fullscreen" title="全屏显示当前窗口"><svg class="ico"><use href="#i-fullscreen"/></svg><span>对话全屏</span></button></div></header>
+  <main class="main" id="main" data-chat-empty>
+    <button type="button" id="chat-corner-menu" aria-label="展开侧边栏" aria-controls="sidebar" title="展开侧边栏"><svg class="ico" aria-hidden="true"><use href="#i-menu"/></svg></button>
+    <div class="workspace-head" id="chat-navigation">
+      <nav id="workspace-strip" aria-label="工作区分页" hidden>
+        <div id="workspace-tabs"></div>
+        <div id="workspace-tab-menu" role="menu" aria-label="管理会话分页" tabindex="-1" popover="manual" hidden>
+          <button type="button" role="menuitem" data-side="left">关闭左侧所有分页</button>
+          <button type="button" role="menuitem" data-side="right">关闭右侧所有分页</button>
+          <button type="button" role="menuitem" data-side="others">仅保留此分页</button>
+        </div>
+        <button type="button" id="workspace-open-jump" class="icon-btn" aria-label="快速切换会话" title="快速切换会话 (Ctrl+K / Cmd+K)"><svg class="ico" aria-hidden="true" viewBox="0 0 24 24"><path d="M4 7h14m-4-4 4 4-4 4M20 17H6m4-4-4 4 4 4"/></svg></button>
+        <button type="button" id="workspace-show-files" class="icon-btn" aria-label="文件浏览器" title="文件浏览器" aria-controls="file-panel" aria-expanded="false"><svg class="ico" aria-hidden="true"><use href="#i-folder"/></svg></button>
+      </nav>
+    <header class="topbar"><div class="topbar-lead"><button class="icon-btn sidebar-open" id="menu" title="展开侧边栏" aria-label="展开侧边栏"><svg class="ico"><use href="#i-menu"/></svg></button><div class="session"><div class="session-title"><span class="session-num" id="selected-number" hidden></span><button type="button" id="selected-title" title="修改当前对话名称" disabled>选择一个会话</button></div><div class="session-sub" id="selected-sub">从左侧选择 tmux pane</div></div></div><div class="top-actions"><button class="route-btn" id="route-switch" title="下载线路：TS → 局域网 → CF（点子节点时也切换它的线路）" aria-label="下载线路">TS</button><div class="status"><span class="status-dot" id="status-dot"></span><span class="status-text" id="status-text">未连接</span></div><button class="share-btn icon-only" id="tabs-toggle" type="button" hidden title="隐藏分页栏" aria-label="隐藏分页栏" aria-controls="workspace-strip" aria-expanded="true"><svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3.5" y="5" width="17" height="14" rx="2.5"/><path d="M3.5 10h17M10 5v5"/></svg></button><div class="mode-switch" role="group" aria-label="视图切换"><button class="mode-btn active" id="chat-mode" title="聊天视图" aria-label="聊天视图" aria-pressed="true"><svg class="ico"><use href="#i-chat"/></svg></button><button class="mode-btn" id="terminal-mode-button" title="终端视图" aria-label="终端视图" aria-pressed="false"><svg class="ico"><use href="#i-terminal"/></svg></button></div><button class="share-btn icon-only" id="grid-add" disabled title="加到多窗口" aria-label="加到多窗口"><svg class="ico"><use href="#i-grid"/></svg></button><button class="share-btn icon-only" id="fav-toggle" disabled title="收藏到主页" aria-label="收藏到主页" aria-pressed="false"><svg class="ico"><use href="#i-star"/></svg></button><button class="share-btn icon-only" id="pane-close" disabled title="关闭这个窗格" aria-label="关闭这个窗格"><svg class="ico"><use href="#i-trash"/></svg></button><button class="share-btn icon-only" id="chat-search-button" disabled title="在这段对话里找" aria-label="对话内搜索" aria-pressed="false"><svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="10.5" cy="10.5" r="6.2"/><path d="M15.2 15.2 20 20"/></svg></button><button class="share-btn icon-only" id="agents-button" disabled title="子 agent 调用" aria-label="子 agent 调用" aria-pressed="false"><svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><circle cx="6" cy="6" r="2.2"/><circle cx="6" cy="18" r="2.2"/><circle cx="18" cy="12" r="2.2"/><path d="M8.2 6.9 15.8 11M8.2 17.1 15.8 13"/></svg></button><button class="share-btn icon-only" id="share-button" disabled title="分享" aria-label="分享"><svg class="ico"><use href="#i-share"/></svg></button><button class="fullscreen-btn" id="fullscreen" title="全屏显示当前窗口"><svg class="ico"><use href="#i-fullscreen"/></svg><span>对话全屏</span></button></div></header></div>
     <div class="error-banner" id="error"></div>
     <div class="toast" id="toast" role="status" aria-live="polite" hidden></div>
     <aside class="agents-panel" id="agents-panel" hidden aria-label="子 agent 调用">
@@ -322,11 +355,22 @@
     </aside>
     <section class="conversation"><div class="chat-search" id="chat-search" hidden role="search" aria-label="对话内搜索">
       <input id="cs-input" type="search" placeholder="在这段对话里找…" autocomplete="off" spellcheck="false" aria-label="搜索词">
+      <button id="cs-turns" type="button" aria-controls="cs-outline" aria-expanded="false">用户消息</button>
       <span class="cs-count" id="cs-count" role="status" aria-live="polite"></span>
       <button class="cs-btn" id="cs-prev" type="button" title="上一个（Shift+Enter）" aria-label="上一个">↑</button>
       <button class="cs-btn" id="cs-next" type="button" title="下一个（Enter）" aria-label="下一个">↓</button>
       <button class="cs-btn cs-close" id="cs-close" type="button" title="关闭（Esc）" aria-label="关闭搜索">×</button>
-    </div><div class="scroll" id="scroll"><div class="empty" id="empty"><div><strong>选择一个 tmux 会话</strong>实时查看内容，并在下方继续输入</div></div><div class="earlier-bar" id="earlier-bar" hidden><button class="earlier-btn" id="load-earlier" type="button">加载更早的消息</button></div><div class="transcript" id="transcript"><section id="transcript-notice" class="transcript-empty" hidden>
+    </div><nav id="cs-outline" aria-label="当前记录里的用户消息" hidden>
+      <div id="cs-turn-list"></div>
+      <div class="cs-turn-pages"><button id="cs-newer" type="button" hidden>更新一页</button><span id="cs-turn-count" role="status"></span><button id="cs-older" type="button" hidden>更早一页</button></div>
+    </nav><div id="chat-read-retry" hidden>
+      <div role="status"><strong id="read-retry-status"></strong><span id="read-retry-detail"></span></div>
+      <button type="button" id="read-retry-now">立即重试</button>
+    </div><div class="scroll" id="scroll"><div class="empty" id="empty"><div class="chat-landing">
+      <div role="status"><strong id="landing-title">正在读取会话</strong><p id="landing-detail">正在连接主机目录…</p></div>
+      <div class="landing-actions"><button type="button" id="workspace-empty-jump" hidden>浏览会话</button><button type="button" id="landing-create" hidden>新建会话</button><button type="button" id="landing-retry" hidden>重新读取</button></div>
+      <nav id="landing-recent" aria-label="最近访问的会话" hidden></nav>
+    </div></div><div class="earlier-bar" id="earlier-bar" hidden><button class="earlier-btn" id="load-earlier" type="button">加载更早的消息</button></div><div class="transcript" id="transcript"><section id="transcript-notice" class="transcript-empty" hidden>
       <b id="transcript-notice-title"></b><p id="transcript-notice-detail"></p>
       <button type="button" id="empty-screen">打开终端</button>
     </section><div id="transcript-messages"></div><article class="chat-message assistant" id="native-form" hidden aria-labelledby="native-form-title"><div class="assistant-body"><h3 id="native-form-title"></h3><select id="native-request" aria-label="选择待处理请求" hidden></select><form hidden aria-labelledby="native-form-title"><div class="native-fields"></div><button type="submit">提交全部答案</button></form><p role="status"></p><button id="native-open-terminal" class="native-terminal" type="button" aria-controls="live-tail-surface live-keys-nav">展开实时终端</button></div></article></div><aside id="relay-receipts" aria-label="发出的中继消息" hidden></aside><div class="message-shell" id="message-shell" hidden><div class="agent-label"><span class="agent-mark" id="agent-mark">T</span><span id="agent-name">tmux</span></div><div class="terminal-frame"><pre class="capture-output" id="terminal"></pre></div></div><article class="chat-message assistant" id="cursor-chat" hidden aria-labelledby="cursor-chat-question">
@@ -348,7 +392,8 @@
 <button type="button" data-key="Space">Space</button>
 <button type="button" data-key="C-c">Ctrl+C</button>
 <button type="button" data-key="C-d">Ctrl+D</button>
-</fieldset></div></section><div id="interaction-inline"></div></div></div><div class="agent-progress" id="agent-progress"><span class="net-dot" id="net-dot" title="网络：通畅" role="img" aria-label="网络：通畅"></span><span class="pending-wave" id="agent-progress-wave"><i></i><i></i><i></i></span><span id="agent-progress-label" role="status">idle</span><span class="elapsed" id="agent-progress-elapsed"></span></div><button class="jump" id="jump">回到最新 ↓</button>
+<button type="button" data-key="C-s">Ctrl+S</button>
+</fieldset></div></section><div id="interaction-inline"></div></div></div><div class="reader-controls"><div class="agent-progress" id="agent-progress"><span class="net-dot" id="net-dot" title="网络：通畅" role="img" aria-label="网络：通畅"></span><span class="pending-wave" id="agent-progress-wave"><i></i><i></i><i></i></span><span id="agent-progress-label" role="status">idle</span><span class="elapsed" id="agent-progress-elapsed"></span></div><button class="jump" id="jump" type="button" aria-label="回到最新消息" title="回到最新消息"><svg class="ico" aria-hidden="true" viewBox="0 0 24 24"><path d="M12 4v15m-6-6 6 6 6-6"/></svg></button></div>
 <div class="terminal-mode" id="terminal-mode"><div class="terminal-host" id="terminal-host"></div><button class="terminal-jump" id="terminal-jump" type="button" hidden>回到底部</button><div class="terminal-keys" id="terminal-keys"><input id="terminal-input" class="terminal-kb-input" type="text" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" enterkeyhint="send" tabindex="-1" aria-hidden="true"><div class="terminal-key-row"><div class="terminal-key-scroll"><button class="terminal-key" data-key="ArrowUp">↑</button><button class="terminal-key" data-key="ArrowDown">↓</button><button class="terminal-key" data-key="ArrowLeft">←</button><button class="terminal-key" data-key="ArrowRight">→</button><button class="terminal-key" data-key="Enter">Enter</button><button class="terminal-key" data-key="Tab">Tab</button><button class="terminal-key" data-key="Escape">Esc</button><button class="terminal-key" data-mod="ctrl">ctrl</button><button class="terminal-key" data-mod="alt">alt</button><button class="terminal-key" data-ctrl-key="c">^C</button><button class="terminal-key icon-key" id="terminal-paste" type="button" title="粘贴" aria-label="粘贴"><svg class="ico"><use href="#i-paste"/></svg></button><button class="terminal-key wide" data-key="BackTab">shift tab</button></div><div class="terminal-key-groups" role="group" aria-label="扩展按键分组">
   <button type="button" class="terminal-key" data-key-group="nav" aria-controls="terminal-group-nav" aria-pressed="true">导航</button>
   <button type="button" class="terminal-key" data-key-group="control" aria-controls="terminal-group-control" aria-pressed="false">控制</button>
@@ -426,6 +471,10 @@
       <label class="field" id="session-bot-field" hidden>会话归属
         <select id="session-bot"><option value="">普通会话</option></select>
       </label>
+    <div id="session-bot-tools" class="bot-tool-options" hidden>
+      <label><input id="session-bot-skills" type="checkbox" checked>继承主机 Skills</label>
+      <label><input id="session-bot-mcp" type="checkbox" checked>继承主机 MCP</label>
+    </div>
       <label class="field" id="session-bot-name-field" hidden>Bot 名称
         <input id="session-bot-name" maxlength="64" autocomplete="off">
       </label>
@@ -444,6 +493,9 @@
       <label class="field" id="session-kimi-mode" hidden>会话界面
         <select id="session-kimi-chat"><option value="terminal">终端</option><option value="acp">结构化 Chat</option></select>
       </label>
+      <div class="bot-tool-options" id="session-permissions" hidden>
+        <label for="session-full-access"><input id="session-full-access" type="checkbox" checked>完整授权</label>
+      </div>
       <p class="dialog-hint" id="session-agent-hint" hidden></p>
       <label class="field" id="session-args-field" hidden>agent 参数（可选）
         <input id="session-args" maxlength="512" spellcheck="false" autocomplete="off" placeholder="--model sonnet …">
@@ -584,24 +636,6 @@
   .pane-need{flex:none;font-size:10px;line-height:1;padding:2px 5px;border-radius:999px;background:color-mix(in srgb,var(--amber) 16%,var(--card));color:var(--ink);font-weight:650}
   .pane.needs-you{background:color-mix(in srgb,var(--amber) 10%,transparent)}
 </style>
-<!-- 等你回答收件箱（借鉴清单第 7 项）：亮灯历史，打开即标已读 -->
-<div class="inbox-drawer" id="inbox-drawer" hidden role="dialog" aria-label="等你回答收件箱">
-  <div class="inbox-head"><b>等你回答</b><button class="prompt-x" id="inbox-close" type="button" title="关闭" aria-label="关闭"><svg class="ico"><use href="#i-close"/></svg></button></div>
-  <div class="inbox-filters" aria-label="动态分类"><button type="button" data-inbox-tab="pending" aria-pressed="true">需我处理</button><button type="button" data-inbox-tab="results" aria-pressed="false">有新结果</button></div>
-  <div class="inbox-list">
-    <section id="inbox-pending-section"><h3 id="inbox-pending-title" hidden>待处理</h3><div id="inbox-list"></div>
-    <button class="prompt-btn" id="inbox-more" type="button" hidden>更多待处理</button>
-    <div class="inbox-empty" id="inbox-empty" hidden>暂无待处理事项</div>
-    <div class="collab-form"><div id="inbox-tasks"></div>
-      <form id="task-report" class="collab-form" hidden><label>执行结果或产物位置<textarea required maxlength="16000" rows="2" id="task-result-text"></textarea></label>
-      <button value="delivered">交付结果</button><button value="failed">报告失败</button></form></div></section>
-    <section id="inbox-result-section" hidden><div id="inbox-results" class="collab-form"></div><div id="inbox-activity"></div><p id="relay-no-results" hidden>暂无新结果</p></section>
-    <span role="status" id="task-status"></span>
-  </div>
-  <div class="inbox-state" id="inbox-state" hidden></div>
-  <div class="inbox-foot"><span class="prompt-state" id="inbox-status"></span></div>
-</div>
-<div class="inbox-backdrop" id="inbox-backdrop" hidden></div>
 <div id="interaction-popup"><div id="interaction-cards">
 <div class="prompt-card" id="prompt-card" hidden tabindex="0" role="dialog" aria-label="agent 正在等待选择">
   <div class="prompt-head"><span class="prompt-title" id="prompt-card-title"></span><button class="prompt-x" id="prompt-card-close" type="button" title="收起（不发任何键）" aria-label="收起"><svg class="ico"><use href="#i-close"/></svg></button></div>
@@ -626,8 +660,29 @@
 <div class="cf-bar"><button class="cf-attach" id="inspect-interaction" hidden type="button" disabled>查看交互</button><label class="placement-control" hidden title="交互卡片显示方式"><span class="placement-caption" aria-hidden="true"><span id="placement-short">内嵌</span><svg class="ico"><use href="#i-chevron"/></svg></span><select id="interaction-placement" aria-label="交互卡片显示方式" title="交互卡片显示方式（本浏览器）">
   <option value="inline">聊天内显示</option><option value="popup">浮窗显示</option><option value="manual" hidden disabled>仅手动查看</option></select></label><button class="cf-attach" id="attach" type="button" title="添加附件（存到 pane 目录下的 upload_files）" aria-label="添加附件" disabled><svg class="ico"><use href="#i-paperclip"/></svg><span>附件</span></button><div class="model-pick" id="model-pick-wrap" hidden><button type="button" class="model-toggle" id="model-toggle" aria-haspopup="true" aria-expanded="false" title="切换这个 agent 使用的模型"><svg class="ico"><use href="#i-gear"/></svg><span id="model-current">模型</span><svg class="ico model-caret"><use href="#i-chevron"/></svg></button><div class="model-menu" id="model-menu" hidden><input class="model-filter" id="model-filter" type="search" placeholder="筛选模型…" autocomplete="off" spellcheck="false"><div class="model-groups" id="model-groups"></div><button type="button" id="handoff-open" class="model-item">交接到其他会话…</button></div></div><span class="cf-hint">存到当前目录的 upload_files</span></div><div class="cf-strip" id="uploads" hidden></div><div class="input-complete" id="input-complete" role="listbox" hidden></div><textarea id="input" aria-autocomplete="list" aria-controls="input-complete" disabled placeholder="输入消息，或用 @ 选择接收任务的会话…"></textarea><button class="send" id="send" disabled title="发送" aria-label="发送"><svg class="ico"><use href="#i-arrow-up"/></svg></button></div><div class="composer-foot"><span>Enter 发送 · Shift + Enter 换行 · 开头 @ 选人委派 · / 技能和提示词</span><span class="send-state" id="send-state" role="status"></span></div></div></section>
   </main>
+  <aside id="workspace-files" aria-label="工作区文件" hidden><header>文件</header></aside>
+<!-- 等你回答收件箱（借鉴清单第 7 项）：亮灯历史，打开即标已读 -->
+<dialog class="inbox-drawer" id="inbox-drawer" hidden aria-labelledby="inbox-heading">
+  <div class="inbox-head"><b id="inbox-heading">等你回答</b><button class="prompt-x" id="inbox-close" type="button" title="关闭" aria-label="关闭"><svg class="ico"><use href="#i-close"/></svg></button></div>
+  <div class="inbox-filters" role="group" aria-label="动态分类"><button type="button" data-inbox-tab="pending" aria-pressed="true">需我处理</button><button type="button" data-inbox-tab="results" aria-pressed="false">有新结果</button></div>
+  <div class="inbox-list">
+    <section id="inbox-pending-section"><h3 id="inbox-pending-title" hidden>待处理</h3><div id="inbox-list"></div>
+    <button class="prompt-btn" id="inbox-more" type="button" hidden>更多待处理</button>
+    <span id="inbox-status" class="inbox-announcement" role="status"></span>
+    <div class="inbox-state" id="inbox-state" hidden></div>
+    <button class="prompt-btn" id="inbox-retry" type="button" hidden>重试</button>
+    <div class="inbox-empty" id="inbox-empty" hidden>暂无待处理事项</div>
+    <div class="collab-form"><div id="inbox-tasks"></div>
+      <form id="task-report" class="collab-form" hidden><label>执行结果或产物位置<textarea required maxlength="16000" rows="2" id="task-result-text"></textarea></label>
+      <button value="delivered">交付结果</button><button value="failed">报告失败</button></form></div></section>
+    <section id="inbox-result-section" hidden><div id="inbox-results" class="collab-form"></div><div id="inbox-activity"></div><p id="relay-no-results" hidden>暂无新结果</p></section>
+    <span role="status" id="task-status"></span>
+  </div>
+</dialog>
+<div class="inbox-backdrop" id="inbox-backdrop" hidden></div>
   <div class="drawer-backdrop" id="drawer-backdrop"></div>
 </div>
+<!--WORKSPACE_JUMP-->
 <dialog class="share-dialog" id="share-dialog"><form class="share-form" id="share-form"><h2>分享会话</h2><p>选择访客在这个会话中可以使用的功能。</p><div class="share-grid"><label class="share-field full">分享路径<input id="share-slug" required pattern="[a-z0-9][a-z0-9-]{2,47}" placeholder="share001"></label><label class="share-field">有效期<select id="share-expiry"><option value="3600">1 小时</option><option value="86400" selected>1 天</option><option value="604800">7 天</option><option value="2592000">30 天</option></select></label><label class="share-field">访问密码（可选）<input id="share-password" type="password" autocomplete="new-password"></label>
 <label class="share-field full share-toggle"><input id="share-allow-input" type="checkbox" checked> 允许访客输入（聊天和终端）</label>
 <label class="share-field full share-toggle"><input title="控制模型菜单。开放自由输入的访客也可以输入原生命令。" id="share-allow-model" type="checkbox"> 允许切换模型</label>
@@ -734,19 +789,22 @@
 </div>
 <div class="md-viewer" id="md-viewer" hidden>
       <div class="md-backdrop" data-md-close></div>
-      <section class="md-panel" role="dialog" aria-modal="true" aria-labelledby="md-title">
+      <div id="md-resize" role="separator" tabindex="0" aria-orientation="vertical" aria-label="预览宽度" aria-controls="md-panel" title="拖动或按左右方向键调整预览宽度"></div>
+      <section class="md-panel" id="md-panel" role="dialog" aria-modal="true" aria-labelledby="md-title">
         <header class="md-head">
           <div class="md-title-wrap"><strong id="md-title">文件</strong><span class="md-path" id="md-path"></span></div>
           <div class="md-tools">
             <button class="md-btn" id="md-toggle" type="button" aria-pressed="false">源码</button>
             <a class="md-btn" id="md-download" download>下载</a>
             <a class="md-btn" id="md-open" target="_blank" rel="noopener noreferrer">新标签打开</a>
+            <button class="md-btn" id="md-fold" type="button" aria-label="折叠预览" aria-controls="md-panel" aria-expanded="true">折叠</button>
             <button class="md-btn" id="md-close" type="button" data-md-close aria-label="关闭">关闭</button>
           </div>
         </header>
-        <div class="md-body" id="md-body"></div>
+        <select id="md-picker" aria-label="选择交付文件" hidden></select><div class="md-body" id="md-body"></div>
       </section>
     </div>
+<button id="md-restore" type="button" aria-label="展开预览" aria-controls="md-panel" aria-expanded="false" hidden>预览</button>
 <div class="file-dialog" id="file-dialog" hidden>
   <div class="fd-card" role="dialog" aria-modal="true" aria-labelledby="fd-title">
     <div class="fd-title" id="fd-title"></div>

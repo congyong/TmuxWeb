@@ -59,6 +59,25 @@ class ToolTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     relay.dispatch("join_project", {"project": "A"})
 
+    def test_remote_stdio_requires_own_handle_or_client_binding(self):
+        client = mcp_relay.RelayTools()
+        for name, body in (("send_agent", {"text":"test"}), ("ask_agent", {"question":"test"})):
+            args = dict(body, target="#471")
+            with self.subTest(name=name), patch.dict(os.environ, {}, clear=True), patch.object(
+                    mcp_relay, "local_relay_url", return_value=False), patch.object(
+                    client, "caller_pane") as infer, patch.object(mcp_relay, "request") as request:
+                for extra in ({}, {"caller":None}, {"caller":32}, {"caller":" old#32 "}, {"caller":"old#32\n"}):
+                    with self.assertRaisesRegex(ValueError, "list_agents"):
+                        client.dispatch(name, dict(args, **extra))
+                infer.assert_not_called()
+                request.assert_not_called()
+                with patch.dict(os.environ, {"TMUXWEB_CALLER":"old#32"}):
+                    client.dispatch(name, args)
+                    self.assertEqual(request.call_args.args[1]["caller"], "old#32")
+                    with self.assertRaisesRegex(ValueError, "TMUXWEB_CALLER"):
+                        client.dispatch(name, dict(args, caller="#32"))
+                request.assert_called_once()
+
     def test_list_agents_hides_non_agent_panes_by_default(self):
         recorder = Recorder({"/api/relay/peers": {"peers": PEERS}})
         with patch.object(mcp_relay, "request", recorder):
@@ -72,12 +91,14 @@ class ToolTests(unittest.TestCase):
 
     def test_ask_agent_sends_the_question_and_clamps_the_timeout(self):
         recorder = Recorder({"/api/relay/ask": {"reply": "42", "pane": "%7"}})
-        with patch.object(mcp_relay, "request", recorder):
+        with patch.object(mcp_relay, "request", recorder), patch.object(mcp_relay.RelayTools, "caller_pane", return_value="%4"), patch.object(mcp_relay, "local_relay_url", return_value=True):
             result = mcp_relay.RelayTools().ask_agent({"target": "%7", "question": "  the answer?  ",
                                                        "timeout": 5000})
         path, payload, timeout = recorder.calls[0]
         self.assertEqual(path, "/api/relay/ask")
         self.assertEqual(payload["question"], "the answer?")
+        self.assertEqual(payload["caller"], "%4")
+        self.assertIs(payload["require_caller"], True)
         self.assertEqual(payload["timeout"], 600)
         self.assertEqual(timeout, 630)
         self.assertEqual(result["reply"], "42")
@@ -85,10 +106,10 @@ class ToolTests(unittest.TestCase):
     def test_send_agent_posts_a_message(self):
         recorder = Recorder({"/api/relay/message": {"pane": "abc~%3"}})
         with patch.object(mcp_relay, "request", recorder):
-            mcp_relay.RelayTools().send_agent({"target": "abc~%3", "text": "run the tests"})
+            mcp_relay.RelayTools().send_agent({"target": "abc~%3", "text": "run the tests", "caller": "#1"})
         path, payload, _ = recorder.calls[0]
         self.assertEqual(path, "/api/relay/message")
-        self.assertEqual(payload, {"target": "abc~%3", "text": "run the tests", "submit": True})
+        self.assertEqual(payload, {"target": "abc~%3", "text": "run the tests", "caller": "#1", "require_caller": True, "submit": True})
 
     def test_send_agent_requests_a_bound_async_return(self):
         recorder = Recorder({"/api/relay/message":{"call":"job","submitted":True,"return_state":"waiting"}})
@@ -100,7 +121,7 @@ class ToolTests(unittest.TestCase):
                     tools.send_agent(invalid)
             self.assertEqual(recorder.calls,[])
             receipt = tools.send_agent(dict(args,caller="#1"))
-            self.assertEqual(recorder.calls[-1][1],dict(args,caller="#1",submit=True,delegate=True,agent_only=True))
+            self.assertEqual(recorder.calls[-1][1],dict(args,caller="#1",submit=True,delegate=True,agent_only=True,require_caller=True))
             self.assertEqual(receipt["return_state"],"waiting")
             self.assertTrue(receipt["return_result"])
             one_way = tools.send_agent(dict(args,caller="#1",return_result=False))
@@ -476,7 +497,7 @@ class ProtocolTests(unittest.TestCase):
         with patch.object(mcp_relay, "request", failing):
             response = self.server.handle({"jsonrpc": "2.0", "id": 5, "method": "tools/call",
                                            "params": {"name": "ask_agent",
-                                                      "arguments": {"target": "%7", "question": "hi"}}})
+                                                      "arguments": {"target": "%7", "question": "hi", "caller": "%4"}}})
         payload = json.loads(response["result"]["content"][0]["text"])
         self.assertTrue(response["result"]["isError"])
         self.assertEqual(payload["error"], "pane looks busy")
@@ -693,21 +714,21 @@ class SendAgentSubmittedTests(unittest.TestCase):
         recorder = Recorder({"/api/relay/message": {"pane": "abc~%3", "status": "pasted_not_submitted",
                                                     "submitted": False}})
         with patch.object(mcp_relay, "request", recorder):
-            result = mcp_relay.RelayTools().send_agent({"target": "abc~%3", "text": "run the tests"})
+            result = mcp_relay.RelayTools().send_agent({"target": "abc~%3", "text": "run the tests", "caller": "#1"})
         self.assertFalse(result["sent"])
         self.assertFalse(result["submitted"])
 
     def test_reports_sent_when_submitted(self):
         recorder = Recorder({"/api/relay/message": {"pane": "abc~%3", "status": "sent", "submitted": True}})
         with patch.object(mcp_relay, "request", recorder):
-            result = mcp_relay.RelayTools().send_agent({"target": "abc~%3", "text": "run the tests"})
+            result = mcp_relay.RelayTools().send_agent({"target": "abc~%3", "text": "run the tests", "caller": "#1"})
         self.assertTrue(result["sent"])
         self.assertTrue(result["submitted"])
 
     def test_old_server_without_submitted_field_still_reports_sent(self):
         recorder = Recorder({"/api/relay/message": {"pane": "abc~%3"}})
         with patch.object(mcp_relay, "request", recorder):
-            result = mcp_relay.RelayTools().send_agent({"target": "abc~%3", "text": "run the tests"})
+            result = mcp_relay.RelayTools().send_agent({"target": "abc~%3", "text": "run the tests", "caller": "#1"})
         self.assertTrue(result["sent"])
         self.assertTrue(result["submitted"])
 
@@ -715,7 +736,7 @@ class SendAgentSubmittedTests(unittest.TestCase):
         recorder = Recorder({"/api/relay/message": {"pane": "abc~%3", "status": "retrying",
                                                     "submitted": False, "retrying": True}})
         with patch.object(mcp_relay, "request", recorder):
-            result = mcp_relay.RelayTools().send_agent({"target": "abc~%3", "text": "run the tests"})
+            result = mcp_relay.RelayTools().send_agent({"target": "abc~%3", "text": "run the tests", "caller": "#1"})
         self.assertFalse(result["sent"])
         self.assertFalse(result["submitted"])
         self.assertTrue(result["retrying"])

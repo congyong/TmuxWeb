@@ -1,0 +1,73 @@
+# Session sleep and wake
+
+An agent session that nobody has used for 24 hours is put to sleep: the
+agent process exits and frees its memory, the tmux pane stays, and the
+conversation is kept by the agent's own session file. Opening the Chat, or
+typing in the pane, starts the agent again on the same conversation.
+
+## Which sessions
+
+| Agent | Where it sleeps | Wake command |
+| --- | --- | --- |
+| Kimi | this node, SSH hosts, child nodes | `kimi --session <id>` |
+| Claude Code | this node and child nodes | `claude --resume <id>` |
+| Codex | this node and child nodes | `codex resume <id>` |
+
+Only a session started or restarted from TmuxWeb is covered, because the
+agent has to run under the sleep supervisor (`tmuxweb/sleep_owner.py`). A
+pane the supervisor owns carries the tmux option `@tmuxweb_sleep`. A session
+started by hand in a terminal never sleeps. Restart it from TmuxWeb to bring
+it under supervision.
+
+A launch is supervised only when waking can reproduce it by adding the resume
+arguments: the plain command, known flags, and at most one resume ID. A start
+prompt, `--continue`, `-p`, `codex exec` and unknown flags are left alone
+(`hibernation.supports_launch`).
+
+Set `TMUX_WEB_AUTO_HIBERNATE=0` on a node to turn the feature off.
+
+## When a session sleeps
+
+Every item must be established. An item that cannot be read counts as "no".
+
+- The last turn ended cleanly at least 24 hours ago, and nothing was written
+  after it except the agent's own bookkeeping rows.
+- The pane has shown no activity and nobody has opened its Chat for 24 hours.
+- No terminal client is attached to its tmux session.
+- The empty composer is on screen: no question, no approval, no menu, no
+  unsent text.
+- Nothing is queued for it, and it owes no reply to another agent.
+- It runs no sub-agent, background shell or background terminal.
+- The conversation to resume is known from the live process, not from the
+  start arguments.
+
+How the last three are read differs by agent:
+
+| | Conversation in use | Running work | Unsent text |
+| --- | --- | --- | --- |
+| Claude Code | `~/.claude/sessions/<pid>.json`, matched to the process by its start time. It follows `/clear` and `/resume`. | the same record: only `idle` passes (`busy` is a turn, `shell` a background shell) | the prompt box between the two rules holds only `❯` |
+| Codex | the newest session file of the folder, when the end of its last reply is on screen and no other Codex pane shares the folder | children other than Codex's own helpers and its configured tool servers; the text "background terminal" on screen | the `›` row is empty or shows only the dim hint |
+| Kimi | the session named on the welcome panel or by the managed client | the session's task roster | the input row is empty |
+
+The viewing record is saved next to the home database as
+`sleep-attention.json`, so a service restart does not postpone sleeping by
+another 24 hours. A node with no record yet waits one full day first.
+
+## Waking
+
+- Opening the Chat wakes the session. History is shown at once from the
+  session file; the status strip reads 已休眠 · 正在唤醒原会话 until the agent
+  is back.
+- A share visitor who may send messages wakes it the same way. A read-only
+  visitor sees the history and leaves it asleep.
+- A key pressed in the pane wakes it too.
+- Text sent while it is waking is refused with 正在恢复原会话，请稍后重试发送.
+  Input is released only when the agent runs the same conversation again and
+  its empty composer is on screen. A start-up prompt of the agent, such as
+  Codex's update offer, has to be answered in the terminal first.
+
+## Checking one pane
+
+`GET /api/panes/{pane}/hibernation` returns the verdict and the reasons that
+hold it back, for example `idle_window`, `foreground`, `draft`,
+`children_unknown`, `session_unverified`.

@@ -55,7 +55,22 @@ def get(ident):
     bot = {"id": ident, "name": name, "agent": agent}
     if record.get("node_account") is True:
         bot["node_account"] = True
+    if agent == "hermes":
+        for key in ("inherit_skills", "inherit_mcp"):
+            if isinstance(record.get(key), bool):
+                bot[key] = record[key]
     return bot
+
+
+def share_instance(ident):
+    # Bot names determine IDs. Bind links to this manifest, including for legacy Bots.
+    info = (directory(ident) / "bot.json").stat(follow_symlinks=False)
+    return hashlib.sha256(f"{info.st_dev}:{info.st_ino}:{info.st_ctime_ns}".encode()).hexdigest()
+
+
+def check_instance(ident, expected):
+    if expected and share_instance(ident) != expected:
+        raise DocumentConflict("原 Bot 已变更")
 
 
 def listing():
@@ -74,17 +89,23 @@ def listing():
     return sorted(bots, key=lambda item: item["name"].casefold())
 
 
-def create(name, agent):
+def create(name, agent, inherit_skills=True, inherit_mcp=True):
     name = unicodedata.normalize("NFC", name.strip())
     if not 1 <= len(name) <= 64 or not name.isprintable() or agent not in PROFILES:
         raise ValueError("请填写 Bot 名称并选择已安装的 harness")
     ident = hashlib.sha256(name.casefold().encode()).hexdigest()[:24]
     path = directory(ident)
-    if path.exists():
+    def existing_bot():
         existing = get(ident)
         if existing["agent"] != agent:
             raise ValueError("同名 Bot 已绑定其他 harness")
+        if agent == "hermes" and any(key in existing and existing[key] != value for key, value in (
+                ("inherit_skills", inherit_skills), ("inherit_mcp", inherit_mcp))):
+            raise ValueError("同名 Bot 已使用其他工具继承选项，请选择已有 Bot 或更换名称")
         return existing
+
+    if path.exists():
+        return existing_bot()
     record = {"id": ident, "name": name, "agent": agent, "node_account": True}
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     # Publish only fully initialized homes. Concurrent creates can reuse the winner.
@@ -104,18 +125,21 @@ def create(name, agent):
         memory = path / "MEMORY.md"
         (stage/"SOUL.md").write_text(
             f"# {name}\n\n在这里描述{name}的用途、说话方式，以及它绝不能做的事。\n\n"
-            f"开始新对话时读取 {memory}，将需要在本 Bot 的其他 Chat 使用的约定记入该文件。\n",
+            f"开始新对话时读取 {path / 'USER.md'} 中的用户偏好和 {memory}，将需要在本 Bot 的其他 Chat 使用的约定记入该文件。\n",
             encoding="utf-8",
         )
         if agent == "hermes":
             (profile/"memories").mkdir()
             (profile/"memories/MEMORY.md").touch()
+            (profile/"memories/USER.md").touch()
+            (stage/"USER.md").symlink_to(".hermes/memories/USER.md")
             (stage/"MEMORY.md").symlink_to(".hermes/memories/MEMORY.md")
             # Native editors that atomically replace SOUL.md keep the canonical file visible.
             (stage/"SOUL.md").rename(profile/"SOUL.md")
             (stage/"SOUL.md").symlink_to(".hermes/SOUL.md")
         else:
             (stage/"MEMORY.md").write_text("", encoding="utf-8")
+            (stage/"USER.md").touch()
             instructions = "CLAUDE.md" if agent == "claude" else "AGENTS.md"
             (profile/instructions).symlink_to("../SOUL.md")
         key, folder = PROFILES[agent]
@@ -124,6 +148,9 @@ def create(name, agent):
         default = Path.home() / folder
         source = Path(os.environ.get(key) or default).expanduser()
         bot_defaults.seed(agent, source, profile)
+        if agent == "hermes":
+            bot_defaults.inherit_tools(source, profile, inherit_skills, inherit_mcp)
+            record.update(inherit_skills=inherit_skills, inherit_mcp=inherit_mcp)
         (stage/"bot.json").write_text(json.dumps(record, ensure_ascii=False), encoding="utf-8")
         try:
             stage.rename(path)
@@ -131,10 +158,7 @@ def create(name, agent):
         except OSError:
             if not path.is_dir():
                 raise
-            existing = get(ident)
-            if existing["agent"] != agent:
-                raise ValueError("同名 Bot 已绑定其他 harness")
-            return existing
+            return existing_bot()
     return record
 
 
@@ -151,6 +175,21 @@ def reserve_chat(bot, chat_id=""):
         raise ValueError("Bot 的 chats 目录无效")
     path.mkdir(mode=0o700)
     return path
+
+
+def conversation_title(messages):
+    """A short topic from a human turn, without TUI output, relay envelopes or tool results."""
+    for msg in reversed(messages):
+        text = msg.get("text")
+        if msg.get("role") != "user" or not isinstance(text, str):
+            continue
+        line = next((s.strip() for s in text.splitlines() if s.strip()), "")
+        if not line or line.startswith(("/", "<", "[TMUXWEB", "[TmuxWeb", "TMUXWEB_", "# AGENTS.md")):
+            continue
+        title = " ".join("".join(c for c in line if c.isprintable() or c.isspace()).split())
+        if len(title) >= 4 and title.casefold() not in ("continue", "继续执行", "go ahead", "thanks"):
+            return title if len(title) <= 36 else title[:35] + "…"
+    return ""
 
 
 def binding(pane):
@@ -185,13 +224,31 @@ def _native_profile(base, profiles):
     return path
 
 
-def _promote_hermes_profile(base, profiles):
-    # Preserve SQLite inodes and open handles. Both old and new paths name the same
-    # directory immediately after the exchange, even for an already running CLI.
-    target = base / ".hermes"
+@contextmanager
+def _reserve_hermes_home(target):
+    """Hold Hermes' runtime lock across moves of its physical home and database."""
+    lock_path = target / "gateway.lock"
+    fd = os.open(lock_path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_nlink != 1:
+            raise ValueError("Hermes gateway 锁文件无效")
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            yield False
+            return
+        if not os.path.samestat(info, lock_path.lstat()):
+            raise ValueError("Hermes gateway 锁已变更，请重试")
+        yield True
+    finally:
+        os.close(fd)
+
+
+def _exchange_hermes_profile(target, profiles):
     if target.stat().st_dev != profiles.stat().st_dev:
         raise ValueError("旧 Hermes Bot 与原生 profiles 不在同一文件系统，请停用该 Bot 后迁移数据")
-    native = profiles / ("tmuxweb-" + base.name + "-" + secrets.token_hex(6))
+    native = profiles / ("tmuxweb-" + target.parent.name + "-" + secrets.token_hex(6))
     exchange = getattr(ctypes.CDLL(None, use_errno=True), "renameat2", None)
     if exchange is None:
         raise ValueError("此系统无法原子迁移旧 Hermes profile")
@@ -212,7 +269,7 @@ def _pin_legacy_alias(legacy, expected, destination):
 
 
 def hermes_profile(base):
-    """Return a physical named profile: Hermes resolves it before spawning the gateway."""
+    """Return the physical Bot home, deferring migration while a gateway owns it."""
     if base != directory(base.name) or base.is_symlink() or not base.is_dir():
         raise ValueError("Hermes Bot 配置目录无效")
     source, profiles = _hermes_paths()
@@ -231,11 +288,12 @@ def hermes_profile(base):
                 raise ValueError("Hermes profile 名称已被其他目录使用")
             if (profiles / ".deleted" / legacy.name).exists():
                 raise ValueError("此 Bot 的 Hermes profile 已标记删除")
-            native = _promote_hermes_profile(base, profiles)
-        if (profiles / ".deleted" / native.name).exists():
-            raise ValueError("此 Bot 的 Hermes profile 已标记删除")
-        # Old CLI launchers keep working after archival or recreation under the same name.
-        _pin_legacy_alias(legacy, target, native)
+            with _reserve_hermes_home(target) as reserved:
+                native = _exchange_hermes_profile(target, profiles) if reserved else target
+        if native != target:
+            if (profiles / ".deleted" / native.name).exists():
+                raise ValueError("此 Bot 的 Hermes profile 已标记删除")
+            _pin_legacy_alias(legacy, target, native)
         bot_defaults.inherit_missing_hermes(source, native)
     return native
 
@@ -272,7 +330,7 @@ def _locked_home(base):
         os.close(fd)
 
 
-def _live_chats(backend, ident):
+def live_chats(backend, ident):
     try:
         panes = backend.list_panes()
     except RuntimeError as exc:
@@ -289,12 +347,19 @@ class BotInUse(ValueError):
 
 def archive(backend, ident):
     base = directory(ident)
-    with _locked_home(base):
+    with _locked_home(base), ExitStack() as locks:
         bot = get(ident)
-        if _live_chats(backend, ident):
+        if live_chats(backend, ident):
             raise BotInUse("请先关闭这个 Bot 的所有 Chat，再删除 Bot")
         archived = base.with_name(".deleted-" + ident + "-" + secrets.token_hex(8))
         if bot["agent"] == "hermes":
+            # A gateway can keep serving this Bot after its last pane closes.
+            # Serialize against profile migration before deciding which directory moves.
+            profile_lock = locks.enter_context((base / "bot.json").open("rb"))
+            fcntl.flock(profile_lock, fcntl.LOCK_EX)
+            target = base / ".hermes"
+            if not target.is_symlink() and not locks.enter_context(_reserve_hermes_home(target)):
+                raise BotInUse("Hermes gateway 仍在使用这个 Bot 的数据库，请先停止该 Bot 的 gateway 再删除")
             _, profiles = _hermes_paths()
             legacy = profiles / ("tmuxweb-" + ident)
             _pin_legacy_alias(legacy, base / ".hermes", archived / ".hermes")
@@ -307,11 +372,12 @@ def archive(backend, ident):
     return {"removed": True}
 
 
-def open_chat(backend, bot, chat_id, title, command, keep_open, in_session=""):
+def open_chat(backend, bot, chat_id, title, command, keep_open, in_session="", *, expected_instance=""):
     """Serialize first-window selection and request replay across API workers."""
     base = directory(bot["id"])
     with _locked_home(base):
-        members = _live_chats(backend, bot["id"])
+        check_instance(bot["id"], expected_instance)
+        members = live_chats(backend, bot["id"])
         chat_id = chat_id or secrets.token_hex(12)
         token = bot["id"] + "/" + chat_id
         for pane in members:
@@ -334,10 +400,23 @@ class DocumentConflict(ValueError):
     pass
 
 
-def document(ident, kind, content=None, revision=None):
+def import_tools(ident, skills, mcp):
+    base = directory(ident)
+    with _locked_home(base):
+        if get(ident)["agent"] != "hermes":
+            raise ValueError("此 Bot 没有 Hermes profile")
+        source, _ = _hermes_paths()
+        profile = hermes_profile(base)
+        if any((profile / name).is_symlink() for name in ("config.yaml", ".env")):
+            raise ValueError("Bot 配置链接无法安全更新")
+        bot_defaults.inherit_tools(source, profile, skills, mcp)
+    return {"ok": True}
+
+
+def document(ident, kind, content=None, revision=None, *, expected_instance=""):
     """Operate only on canonical profile files while holding the bot directory lock."""
     bot = get(ident)
-    if kind not in ("soul", "memory"):
+    if kind not in ("soul", "user", "memory"):
         raise ValueError("未知 Bot 文档")
     folders = []
     if bot["agent"] == "hermes":
@@ -352,6 +431,7 @@ def document(ident, kind, content=None, revision=None):
         parent = os.open(directory(ident), flags)
         stack.callback(os.close, parent)
         fcntl.flock(parent, fcntl.LOCK_EX if updated is not None else fcntl.LOCK_SH)
+        check_instance(ident, expected_instance)
         if folders and (directory(ident) / ".hermes").is_symlink():
             _, profiles = _hermes_paths()
             native = _native_profile(directory(ident), profiles)
@@ -361,11 +441,18 @@ def document(ident, kind, content=None, revision=None):
         for folder in folders:
             parent = os.open(folder, flags, dir_fd=parent)
             stack.callback(os.close, parent)
-        with os.fdopen(os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent), "rb") as src:
-            info = os.fstat(src.fileno())
-            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
-                raise ValueError("Bot 文档路径无效")
-            data = src.read(limit + 1)
+        try:
+            fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
+        except FileNotFoundError:
+            if kind != "user":
+                raise
+            data = b""  # Older profiles may not have recorded user preferences yet.
+        else:
+            with os.fdopen(fd, "rb") as src:
+                info = os.fstat(src.fileno())
+                if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                    raise ValueError("Bot 文档路径无效")
+                data = src.read(limit + 1)
         if len(data) > limit:
             raise ValueError("文档超过 64 KiB")
         if updated is not None:

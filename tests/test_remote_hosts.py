@@ -1707,6 +1707,33 @@ class RemoteHostTests(unittest.TestCase):
             validate_private_key_text("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITest user@example")
 
 
+class RemoteNewWindowShellTests(unittest.TestCase):
+    """macOS 节点的登录 shell 是 zsh：裸写的 ``=name`` 会被当成命令查找。"""
+
+    def window(self, session):
+        runner = SSHRunner(dict(FAKE_SSH_HOST))
+        sent = []
+
+        def run(command, **_):
+            sent.append(command)
+            return subprocess.CompletedProcess([], 0, b"%7\n", b"")
+        with patch.object(runner, "run", side_effect=run):
+            created = runner.create_session("hermes", "", ["/opt/bin/hermes"], in_session=session)
+        return created, sent[0]
+
+    def test_the_session_target_reaches_tmux_from_zsh(self):
+        for session in ("tofel", "my work", "it's"):
+            created, command = self.window(session)
+            self.assertEqual((created["session"], created["pane_id"]), (session, "%7"))
+            for shell in ("zsh", "sh"):
+                if not __import__("shutil").which(shell):
+                    continue
+                done = subprocess.run([shell, "-c", command], capture_output=True, text=True,
+                                      env={**os.environ, "TMUX_BIN": "echo"})
+                self.assertEqual(done.returncode, 0, done.stderr)
+                self.assertIn(f"-t ={session}: -n hermes", done.stdout)
+
+
 class SSHRunnerPingTests(unittest.TestCase):
     """ping() is the console's online/offline handshake: one cheap check."""
 

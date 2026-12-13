@@ -7,7 +7,8 @@ import path from 'node:path';
 
 const root = path.dirname(new URL(import.meta.url).pathname);
 const indexPage = fs.readFileSync(path.join(root, '..', '..', 'web', 'assets', 'console-app.js'), 'utf8');
-const sharePage = fs.readFileSync(path.join(root, '..', '..', 'web', 'share.html'), 'utf8');
+// A share page runs the console itself, so the share cases below exercise the same functions.
+const sharePage = indexPage;
 
 function grab(page, name) {
   const start = page.indexOf('  function ' + name + '(');
@@ -29,10 +30,9 @@ const deliveryHtml = new Function(grab(indexPage, 'deliveryHtml') + 'return deli
 globalThis.esc = (s) => String(s == null ? '' : s);
 const resendAction = new Function(grab(indexPage, 'resendAction') + 'return resendAction;')();
 const syncResendState = new Function(grab(indexPage, 'syncResendState') + 'return syncResendState;')();
-const shareInputResultText = new Function(grab(sharePage, 'inputResultText') + 'return inputResultText;')();
-const sharePendingClass = new Function(grab(sharePage, 'pendingClass') + 'return pendingClass;')();
+const shareInputResultText = (result) => sendResultState(result).text;
+const sharePendingClass = (result) => sendResultState(result).kind;
 const shareResendAction = new Function(grab(sharePage, 'resendAction') + 'return resendAction;')();
-const shareApplyResend = new Function(grab(sharePage, 'applyResend') + 'return applyResend;')();
 
 test('a retrying send shows 正在重试提交… in the send bar, not 已发送', () => {
   assert.deepEqual(
@@ -110,8 +110,8 @@ test('share inputResultText shows 正在重试提交… for a retrying send', ()
 });
 
 test('share pendingClass leaves the retrying text unstyled', () => {
-  assert.equal(sharePendingClass('正在重试提交…'), '');
-  assert.equal(sharePendingClass('已粘贴但未提交'), 'fail');
+  assert.equal(sharePendingClass({ status: 'retrying', retrying: true }), 'retrying');
+  assert.equal(sharePendingClass({ status: 'pasted_not_submitted' }), 'bad');
 });
 
 test('share resendAction matches the chat page mapping', () => {
@@ -122,28 +122,30 @@ test('share resendAction matches the chat page mapping', () => {
 });
 
 test('share applyResend flips retrying pending items and re-renders', () => {
-  const rendered = [];
-  globalThis.pending = [{ text: 'hi', status: '正在重试提交…' }];
+  const calls = [];
+  globalThis.state = { selected: '%4', pendingMessages: new Map([
+    ['l1', { pane: '%4', text: 'hi', status: 'retrying' }]]) };
   globalThis.resendAction = shareResendAction;
-  globalThis.render = (list) => rendered.push(list);
+  globalThis.setOptimisticStatus = (id, status) => calls.push([id, status]);
+  globalThis.setSendState = () => {};
   try {
-    shareApplyResend({ mode: 'transcript', messages: [{ id: 'u1' }], resend: { status: 'failed', presses: 4 } });
-    assert.equal(globalThis.pending[0].status, '已粘贴但未提交');
-    assert.equal(rendered.length, 1);
-    shareApplyResend({ mode: 'transcript', messages: [], resend: { status: 'retrying', presses: 1 } });
-    assert.equal(rendered.length, 1, 'still retrying: nothing to update');
+    syncResendState({ mode: 'transcript', messages: [{ id: 'u1' }], resend: { status: 'failed', presses: 4 } });
+    assert.deepEqual(calls, [['l1', 'failed']]);
+    syncResendState({ mode: 'transcript', messages: [], resend: { status: 'retrying', presses: 1 } });
+    assert.equal(calls.length, 1, 'still retrying: nothing to update');
   } finally {
-    delete globalThis.pending;
+    delete globalThis.state;
     delete globalThis.resendAction;
-    delete globalThis.render;
+    delete globalThis.setOptimisticStatus;
+    delete globalThis.setSendState;
   }
 });
 
 test('share refresh applies the resend state on every poll, not only on mtime change', () => {
-  const start = sharePage.indexOf('  async function refresh()');
-  assert.notEqual(start, -1, 'missing refresh');
-  const body = sharePage.slice(start, sharePage.indexOf('  function inputResultText', start));
-  const applyAt = body.indexOf('applyResend(d)');
-  assert.notEqual(applyAt, -1, 'refresh must call applyResend');
-  assert.ok(applyAt < body.indexOf("if(d.mtime!==lastMtime)"), 'resend sync must run before the mtime filter');
+  const shareMode = fs.readFileSync(path.join(root, '..', '..', 'web', 'assets', 'share-mode.js'), 'utf8');
+  assert.match(shareMode, /window\.fetch\s*=/, 'the share page must poll through the console transcript call');
+  const start = sharePage.indexOf('  async function refreshTranscript(');
+  const body = sharePage.slice(start, sharePage.indexOf('  let tailTimer', start));
+  assert.ok(body.indexOf('syncResendState(d)') < body.indexOf('if(d.unchanged)'),
+    'resend sync must run before the unchanged return');
 });

@@ -28,10 +28,10 @@ def main():
                    '"conclusion":"criterion passed","unknown_field":"<img src=x>","counter":9007199254740993}')
             structured = relay.marker("ab"*12) + " " + raw
             turns = [
-                {"id":"q","role":"user","text":wire,"relay_receipt":call},
-                {"id":"r","role":"assistant","text":relay.marker(token)+' "已完成"'},
+                {"id":"q","role":"user","timestamp":1700000001,"text":wire,"relay_receipt":call},
+                {"id":"r","role":"assistant","timestamp":"2023-11-14T22:14:20Z","text":relay.marker(token)+' "已完成"'},
                 {"id":"old","role":"user","text":relay.build_prompt("早期的问题","ab"*12,"mcp")},
-                {"id":"structured","role":"assistant","text":structured},
+                {"id":"structured","role":"assistant","timestamp":1700000040,"text":structured},
                 {"id":"partial","role":"assistant","text":structured[:-1]},
                 {"id":"example","role":"user","text":structured},
                 {"id":"quoted","role":"user","text":"参考这个示例\n"+wire},
@@ -42,10 +42,10 @@ def main():
             receiver = dict(base, id="%371", number=42)
             answer='{"status":"ok","title":"示例文件校验","summary":"示例报告已生成"}'
             outbound = dict(call, parent=sender["id"], child=receiver["id"], question=progress_question,
-                            status="ok", progress="submitted", task_stage="delivered", task_result=answer)
+                            created=1700000000, received_at=1700000500, status="ok", progress="submitted", task_stage="delivered", task_result=answer)
             for width in (1440,1180,1024,900,834,768,390):
                 displayed=turns
-                page=browser.new_page(viewport={"width":width,"height":844},service_workers="block")
+                page=browser.new_page(viewport={"width":width,"height":844},service_workers="block",timezone_id="Asia/Shanghai")
                 def route(r):
                     path=urlsplit(r.request.url).path
                     if path=="/" or path.startswith("/assets/"):
@@ -53,8 +53,11 @@ def main():
                         return r.fulfill(status=res.status_code,body=res.content,content_type=res.headers["content-type"])
                     if path=="/api/hosts":
                         return r.fulfill(json={"hosts":[{"id":"localhost","name":"Ubuntu","panes":[base,caller,sender,receiver]}]})
+                    if path.endswith("/relay-history") and "child" in path:
+                        return r.fulfill(json={"revision":"fixture","calls":[dict(outbound,id="12"*6,
+                            created=1700000001,question="已归档协作记录",return_state="received")]})
                     if path=="/api/panes/status":
-                        return r.fulfill(json={"panes":[], "outbound":[outbound, dict(outbound, id="ef"*6, question="进度？")]
+                        return r.fulfill(json={"panes":[], "outbound":[dict(outbound, id="ef"*6, created=1700000060, received_at=1700000061, question="进度？"), outbound]
                                                if "sender=child" in r.request.url else []})
                     if path.endswith("/transcript"):
                         return r.fulfill(json={"provider":"codex","session_id":"demo","mtime":len(displayed),"messages":displayed,"signature":f"{len(displayed)}:{displayed[-1]['id']}"})
@@ -70,6 +73,9 @@ def main():
                 expect(cards.nth(1).locator(".receipt-route")).to_have_text("#4 → #99")
                 expect(cards.nth(1)).to_contain_text("已完成")
                 expect(cards.nth(2).locator(".receipt-route")).to_have_text("MCP → #4")
+                expect(cards.nth(0).locator("time")).to_have_attribute("datetime","2023-11-14T22:13:21.000Z")
+                expect(cards.nth(1).locator("time")).to_have_attribute("datetime","2023-11-14T22:14:20.000Z")
+                expect(cards.nth(2).locator("time")).to_have_count(0)
                 expect(cards.nth(2).locator("a")).to_have_count(0)
                 result=cards.nth(3)
                 expect(result.locator(".relay-summary")).to_contain_text("-12")
@@ -120,7 +126,9 @@ def main():
                         "测试节点预算",f"{i:024x}","mcp")) for i in range(500)]
                     page.goto("http://tmuxweb.test/?pane=%254")
                     expect(cards).to_have_count(500, timeout=15000)
-                    assert page.locator("*").count()<=12000
+                    expect(cards.locator("time")).to_have_count(500)
+                    nodes=page.locator("*").count()
+                    assert nodes<=12000,nodes
                     displayed=[]
                     for j in range(250):
                         tag=f"{j:024x}"
@@ -128,12 +136,23 @@ def main():
                                           dict(turns[3],id=f"r{j}",text=relay.marker(tag)+" "+raw)])
                     page.reload()
                     expect(cards).to_have_count(500, timeout=15000)
-                    assert page.locator("*").count()<=12000
+                    expect(cards.locator("time")).to_have_count(500)
+                    nodes=page.locator("*").count()
+                    assert nodes<=12000,nodes
+                displayed=[{"id":"history-start","role":"assistant","text":"已开始","timestamp":1700000000}]
                 page.goto("http://tmuxweb.test/?pane=child~%250")
+                archived=page.locator('#transcript-messages [data-call-id="'+('12'*6)+'"]')
+                expect(archived).to_contain_text("已归档协作记录")
+                page.reload()
+                expect(archived).to_have_count(1)
+                expect(archived).to_contain_text("发送方已接收回复")
                 receipts=page.locator("#relay-receipts .relay-receipt")
                 expect(receipts).to_have_count(2, timeout=20000)
                 progress, short = receipts.nth(0), receipts.nth(1)
                 expect(progress.locator(".receipt-route")).to_have_text("child#1 → #42")
+                expect(progress.locator("time")).to_have_attribute("datetime","2023-11-14T22:13:20.000Z")
+                expect(progress.locator("time")).to_contain_text("06:13:20")
+                expect(short.locator("time")).to_have_attribute("datetime","2023-11-14T22:14:20.000Z")
                 expect(progress.locator("p")).to_have_text(progress_question)
                 expect(progress.locator("a")).to_have_attribute("href","/?pane=%25371&relay="+call["id"]+"&side=received")
                 bounds=progress.evaluate("""el=>{

@@ -130,6 +130,48 @@ class BotDefaultsTests(unittest.TestCase):
         self.assertFalse((profile / "config.yaml").exists())
         self.assertEqual((profile / ".env").read_text(),"CUSTOM_KEY=private\n")
 
+    def test_hermes_tools_are_independent_and_old_bot_can_import(self):
+        from agent_skills import catalog
+        old = self.bot("hermes", "existing").parent
+        skills = self.host / "skills"
+        for label in ["host-task", "disabled-task"]:
+            folder = skills / label
+            folder.mkdir(parents=True)
+            (folder / "SKILL.md").write_text(f"---\nname: {label}\n---\n")
+        (self.host / "config.yaml").write_text("model: host\nskills: {disabled: disabled-task}\n"
+            "mcp_servers: {hub: {url: 'https://example.invalid', headers: {X: '${HUB_TOKEN}'}, enabled: false}}\n")
+        (self.host / ".env").write_text("HUB_TOKEN=selected\nUNRELATED=secret\n")
+        for skills_on in (False, True):
+            for mcp_on in (False, True):
+                bot = bot_home.create(str((skills_on, mcp_on)), "hermes", skills_on, mcp_on)
+                base = bot_home.directory(bot["id"])
+                profile = base / ".hermes"
+                cfg = yaml.safe_load((profile / "config.yaml").read_text())
+                self.assertEqual(bool(cfg.get("mcp_servers")), mcp_on)
+                self.assertEqual(catalog("hermes", "", base), ["host-task"] if skills_on else [])
+                if mcp_on:
+                    self.assertFalse(cfg["mcp_servers"]["hub"]["enabled"])
+                    self.assertEqual(dotenv_values(profile / ".env"), {"HUB_TOKEN": "selected"})
+                else:
+                    self.assertFalse((profile / ".env").exists())
+        (old / ".hermes/config.yaml").write_text("model: private\nmcp_servers: {hub: {enabled: false}}\n")
+        bot_home.import_tools(old.name, True, True)
+        before = (old / ".hermes/config.yaml").read_bytes()
+        bot_home.import_tools(old.name, True, True)
+        self.assertEqual((old / ".hermes/config.yaml").read_bytes(), before)
+        cfg = yaml.safe_load(before)
+        self.assertEqual(cfg["model"], "private")
+        self.assertEqual(cfg["mcp_servers"]["hub"], {"enabled": False})
+        self.assertFalse((old / ".hermes/.env").exists())
+
+    def test_chat_topics_use_user_text_and_skip_transport_messages(self):
+        rows = [{"role":"user","text":"看看这段编译日志\n更多内容"},
+                {"role":"user","text":"[TMUXWEB_RELAY · mcp] generated"},
+                {"role":"assistant","text":"模型回复"}]
+        self.assertEqual(bot_home.conversation_title(rows), "看看这段编译日志")
+        rows.append({"role":"user","text":"换到新的任务"})
+        self.assertEqual(bot_home.conversation_title(rows), "换到新的任务")
+
     def test_invalid_settings_never_publish_or_echo_secrets(self):
         (self.host/"config.toml").write_text('SECRET FIXTURE = ]')
         with self.assertRaisesRegex(ValueError,"主机 codex") as caught:

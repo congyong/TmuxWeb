@@ -68,6 +68,10 @@ class AgentUnavailable(RuntimeError):
     """No live agent connection (or it died mid-send): falling back is safe."""
 
 
+class AgentReplyTimeout(RuntimeError):
+    """The request may have run, but the connector did not return a reply."""
+
+
 class _Connection:
     """One live agent WebSocket, plus the futures waiting on its replies."""
 
@@ -189,6 +193,13 @@ class AgentRegistry:
             record = self._records.setdefault(host_id, {})
             record["last_transport"] = kind
             record["last_transport_at"] = time.time()
+
+    def chat_ssh_until(self, host_id, *, set_until=None):
+        with self._lock:
+            record = self._records.setdefault(host_id, {})
+            if set_until is not None:
+                record["chat_ssh_until"] = set_until
+            return record.get("chat_ssh_until", 0)
 
     def note_skill_sync(self, host_id, payload):
         with self._lock:
@@ -369,7 +380,7 @@ class AgentRegistry:
         except concurrent.futures.TimeoutError as exc:
             # The loop itself is stuck: the request may have been sent, so
             # this is a timeout, not an "unavailable" — never fall back.
-            raise RuntimeError(
+            raise AgentReplyTimeout(
                 "agent %s did not answer within %ss" % (host_id, timeout)) from exc
 
     async def _do_call(self, connection: _Connection, request_id: str,
@@ -398,7 +409,7 @@ class AgentRegistry:
                 result = await asyncio.wait_for(asyncio.shield(future), timeout)
             except asyncio.TimeoutError as exc:
                 if connection.alive and self.connection(connection.host_id) is connection:
-                    raise RuntimeError(
+                    raise AgentReplyTimeout(
                         "agent %s did not answer within %ss" % (connection.host_id, timeout)) from exc
                 raise AgentUnavailable(
                     "agent %s went away while waiting for a reply" % connection.host_id) from exc
@@ -432,6 +443,11 @@ class AgentTransport(SSHRunner):
     def __init__(self, host: dict, registry: AgentRegistry) -> None:
         super().__init__(host)
         self.registry = registry
+
+    def chat_reader(self):
+        if not self.host_key_pinned() or any(not (hop.get("host_key") or "").strip() for hop in self.jump_chain):
+            return self
+        return _ChatReadTransport(self.host, self.registry)
 
     def run(self, remote_command: str, *, input_bytes: bytes | None = None,
             timeout: int = 15, resolve_tmux: bool = True) -> subprocess.CompletedProcess:
@@ -712,3 +728,32 @@ class AgentTransport(SSHRunner):
             if len(raw) < block:
                 break
             index += 1
+
+
+class _ChatReadTransport(AgentTransport):
+    """Used only for Chat metadata, transcript reads and terminal previews."""
+    @property
+    def probe_timeout(self):
+        return min(super().probe_timeout, 4)
+
+    def run(self, remote_command, *, input_bytes=None, timeout=15, resolve_tmux=True):
+        host_id = self.host["id"]
+        options = dict(input_bytes=input_bytes, timeout=timeout, resolve_tmux=resolve_tmux)
+        ssh = SSHRunner(self.host)
+        if time.monotonic() < self.registry.chat_ssh_until(host_id):
+            try:
+                result = ssh.run(remote_command, **options)
+                if result.returncode != 255:
+                    self.registry.note_transport(host_id, "ssh")
+                    return result
+            except (RuntimeError, OSError):
+                pass  # Retry this read on the WS connection.
+            self.registry.chat_ssh_until(host_id, set_until=0)
+        try:
+            return super().run(remote_command, **options)
+        except AgentReplyTimeout:
+            result = ssh.run(remote_command, **options)
+            if result.returncode == 0:
+                self.registry.note_transport(host_id, "ssh")
+                self.registry.chat_ssh_until(host_id, set_until=time.monotonic() + 30)
+            return result

@@ -33,6 +33,7 @@ import hashlib
 import io
 import json
 import os
+import re
 import subprocess
 import sys
 import time
@@ -118,6 +119,19 @@ def local_relay_url():
     return urllib.parse.urlsplit(base_url()).hostname in ("localhost", "127.0.0.1", "::1")
 
 
+# Pane numbers belong to the receiving console; raw tmux IDs may include up
+# to two host IDs (a federated child can publish an SSH host of its own).
+CALLER_PATTERN = (r"^(?:(?:[a-f0-9]{16}~){0,2}%[0-9]+|[#@]?[1-9][0-9]{0,4}|"
+                  r"@?[a-zA-Z][a-zA-Z0-9]{1,15}[#:/][1-9][0-9]{0,4})$")
+CALLER_HINT = "请用 list_agents 确认发送窗格，填写 caller，例如 #32 或 old#32。"
+
+
+def checked_caller(value):
+    if not isinstance(value, str) or len(value) > 64 or not re.fullmatch(CALLER_PATTERN, value):
+        raise ValueError("caller 缺失或格式无效。" + CALLER_HINT)
+    return value
+
+
 def wants_result(arguments):
     value = arguments.get("return_result", False)
     if type(value) is not bool:
@@ -130,6 +144,8 @@ def wants_result(arguments):
 def project_target(name, arguments):
     field = "target" if name == "remove_project_member" else "caller"
     value = arguments.get(field)
+    if field == "caller":
+        return checked_caller(value)
     if not isinstance(value, str) or not value.strip():
         raise ValueError(f"{field} is required; use a host-scoped pane ID or numbered handle")
     return value.strip()
@@ -171,13 +187,12 @@ class RelayTools:
         global _CALLER_PANE
         if _CALLER_PANE is not None:
             return _CALLER_PANE
-        _CALLER_PANE = ""
         try:
             completed = subprocess.run(
                 ["tmux", "list-panes", "-a", "-F", "#{pane_id}\t#{pane_pid}"],
                 capture_output=True, text=True, timeout=5, check=False)
         except (OSError, subprocess.SubprocessError):
-            return _CALLER_PANE
+            return ""
         owners = {}
         for line in completed.stdout.splitlines():
             pane, _, pid = line.partition("\t")
@@ -199,7 +214,18 @@ class RelayTools:
                 break
             if pid <= 1:
                 break
-        return _CALLER_PANE
+        return ""
+
+    def message_caller(self, arguments):
+        configured = os.environ.get("TMUXWEB_CALLER")
+        if configured is not None:
+            bound = checked_caller(configured)
+            if "caller" in arguments and checked_caller(arguments["caller"]) != bound:
+                raise ValueError("caller 与此 stdio 客户端绑定的 TMUXWEB_CALLER 不一致，请省略 caller。")
+            return bound
+        if "caller" in arguments:
+            return checked_caller(arguments["caller"])
+        return checked_caller(self.caller_pane() if local_relay_url() else None)
 
     def ask_agent(self, arguments: dict) -> dict:
         target = self._target(arguments)
@@ -212,7 +238,7 @@ class RelayTools:
             "timeout": timeout,
             "force": bool(arguments.get("force", False)),
             "source": arguments.get("source") or "mcp",
-            "caller": arguments.get("caller") or self.caller_pane(),
+            "caller": self.message_caller(arguments), "require_caller": True,
         }, timeout=timeout + 30)
         return {"target": target, "reply": result.get("reply", ""), "pane": result.get("pane")}
 
@@ -221,13 +247,7 @@ class RelayTools:
         text = self._text(arguments, "text", limit=20_000)
         body = {"target": target, "text": text, "submit": bool(arguments.get("submit", True))}
         returning = wants_result(arguments)
-        caller = arguments.get("caller")
-        if not caller and (not returning or local_relay_url()):
-            caller = self.caller_pane()
-        if returning and not caller:
-            raise ValueError("return_result requires caller; supply your host-scoped pane or handle")
-        if caller:
-            body["caller"] = caller
+        body.update(caller=self.message_caller(arguments), require_caller=True)
         if returning or arguments.get("delegate") is True:
             body["delegate"] = True
         if returning:
@@ -433,10 +453,13 @@ class RelayTools:
         sent = False
         if arguments.get("notify", True):
             try:
-                delivery = self.send_agent({"target": target,
-                                            "text": file_notice(result.get("path") or name, size, note)})
-                sent = delivery["submitted"]
-            except RelayError:
+                # Automated upload notices can also originate outside any pane.
+                notice = {"target": target, "submit": True, "text": file_notice(result.get("path") or name, size, note)}
+                caller = os.environ.get("TMUXWEB_CALLER") or (self.caller_pane() if local_relay_url() else "")
+                if caller:
+                    notice.update(caller=checked_caller(caller), require_caller=True)
+                sent = request("/api/relay/message", notice).get("submitted", True)
+            except (RelayError, ValueError):
                 sent = False
         return {"target": target, "path": result.get("path"), "size": result.get("size", size),
                 "notified": sent}
@@ -595,9 +618,8 @@ class RelayTools:
             project = arguments.get("project")
             if name == "create_project":
                 return request("/api/pane-projects", {"project": project})
-            if (name in ("join_project", "leave_project") and not arguments.get("caller")
-                    and local_relay_url()):
-                arguments = dict(arguments, caller=self.caller_pane())
+            if name in ("join_project", "leave_project"):
+                arguments = dict(arguments, caller=self.message_caller(arguments))
             target = project_target(name, arguments)
             change = "add" if name == "join_project" else "remove"
             return request(pane_path(target, "/projects"), {change: [project]}, method="PATCH")
@@ -637,9 +659,12 @@ class RelayTools:
         return handler(arguments or {})
 
 
-def tool_schemas(*, require_project_caller=False, shared=True) -> list[dict]:
+def tool_schemas(*, require_project_caller=False, require_relay_caller=False, shared=True) -> list[dict]:
     """The tool catalogue, shared with the server-side /mcp endpoint."""
     target = {"type": "string", "description": "pane target from list_agents, e.g. \"%12\" or \"<host_id>~%3\""}
+    caller = {"type": "string", "maxLength": 64, "pattern": CALLER_PATTERN,
+              "description": "Your own pane as listed by list_agents, e.g. #32 or old#32. "
+                             "Shared HTTP clients must supply it; pane-local stdio can infer it."}
     projects = []
     for name, description in PROJECT_TOOLS.items():
         properties = {} if name == "list_projects" else {"project": {"type": "string", "minLength": 1, "maxLength": 64}}
@@ -647,7 +672,7 @@ def tool_schemas(*, require_project_caller=False, shared=True) -> list[dict]:
         if name in ("join_project", "leave_project"):
             if require_project_caller:
                 required.append("caller")
-            properties["caller"] = dict(target, description="Your pane handle. Required via HTTP or a remote server URL; local stdio can infer it.")
+            properties["caller"] = caller
         if name == "remove_project_member":
             properties["target"] = target
             required.append("target")
@@ -681,13 +706,12 @@ def tool_schemas(*, require_project_caller=False, shared=True) -> list[dict]:
                 "properties": {
                     "target": target,
                     "question": {"type": "string", "minLength": 1, "maxLength": 20000},
-                    "caller": {"type": "string", "maxLength": 64,
-                               "description": "Your own host-scoped pane or #handle for the call graph, if known."},
+                    "caller": caller,
                     "timeout": {"type": "integer", "minimum": 5, "maximum": 600, "default": DEFAULT_ASK_TIMEOUT},
                     "force": {"type": "boolean", "default": False,
                               "description": "send even when the pane does not look idle"},
                 },
-                "required": ["target", "question"],
+                "required": ["target", "question"] + (["caller"] if require_relay_caller else []),
                 "additionalProperties": False,
             },
         },
@@ -713,14 +737,13 @@ def tool_schemas(*, require_project_caller=False, shared=True) -> list[dict]:
                 "properties": {
                     "target": target,
                     "text": {"type": "string", "minLength": 1, "maxLength": 20000},
-                    "caller": {"type": "string", "maxLength": 64,
-                               "description": "Your host-scoped pane or handle for the delivery receipt."},
+                    "caller": caller,
                     "submit": {"type": "boolean", "default": True},
                     "return_result": {"type": "boolean", "default": False,
                                       "description": "True: track the task and deliver its final result to the caller’s original agent session. Requires caller (local stdio can infer it) and submit=true. False or omitted: no automatic reply."},
                     "delegate": {"type": "boolean", "description": "Track this assignment through explicit delivery. Requires caller and submit."},
                 },
-                "required": ["target", "text"],
+                "required": ["target", "text"] + (["caller"] if require_relay_caller else []),
                 "additionalProperties": False,
             },
         },
@@ -932,7 +955,8 @@ class MCPServer:
         self.tools = tools
 
     def _tools(self) -> list[dict]:
-        return tool_schemas(require_project_caller=not local_relay_url())
+        needs_caller = not local_relay_url() and not os.environ.get("TMUXWEB_CALLER")
+        return tool_schemas(require_project_caller=needs_caller, require_relay_caller=needs_caller)
 
     @staticmethod
     def _result(payload: object, *, is_error: bool = False) -> dict:

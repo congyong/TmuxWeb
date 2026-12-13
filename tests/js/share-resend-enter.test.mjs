@@ -6,7 +6,12 @@ import fs from 'node:fs';
 import path from 'node:path';
 
 const root = path.dirname(new URL(import.meta.url).pathname);
-const page = fs.readFileSync(path.join(root, '..', '..', 'web', 'share.html'), 'utf8');
+const web = path.join(root, '..', '..', 'web');
+// A share page is the console itself (share-mode.js only re-addresses its calls), so the
+// send result a visitor sees is the console's own.
+const page = fs.readFileSync(path.join(web, 'assets', 'console-app.js'), 'utf8');
+const shareMode = fs.readFileSync(path.join(web, 'assets', 'share-mode.js'), 'utf8');
+const gate = fs.readFileSync(path.join(web, 'share.html'), 'utf8');
 
 function grab(name) {
   const start = page.indexOf('  function ' + name + '(');
@@ -22,8 +27,9 @@ function grab(name) {
   throw new Error(`unbalanced ${name}`);
 }
 
-const inputResultText = new Function(grab('inputResultText') + 'return inputResultText;')();
-const pendingClass = new Function(grab('pendingClass') + 'return pendingClass;')();
+const sendResultState = new Function(grab('sendResultState') + 'return sendResultState;')();
+const inputResultText = (result) => sendResultState(result).text;
+const pendingClass = (result) => sendResultState(result).kind;
 
 test('pasted_not_submitted shows the warning text', () => {
   assert.equal(inputResultText({ status: 'pasted_not_submitted', submitted: false }), '已粘贴但未提交');
@@ -39,18 +45,22 @@ test('a missing result defaults to the sent text', () => {
 });
 
 test('the warning text renders with the fail class', () => {
-  assert.equal(pendingClass('已粘贴但未提交'), 'fail');
-  assert.equal(pendingClass('发送失败'), 'fail');
-  assert.equal(pendingClass('已发送 ✓'), 'ok');
-  assert.equal(pendingClass('发送中 …'), '');
+  assert.equal(pendingClass({ status: 'pasted_not_submitted' }), 'bad');
+  assert.equal(pendingClass({ status: 'sent', submitted: true }), 'ok');
+  assert.equal(pendingClass({ status: 'retrying', retrying: true }), 'retrying');
 });
 
 test('sendMessage reads the response body instead of trusting HTTP 200', () => {
-  const start = page.indexOf('  async function sendMessage()');
-  assert.notEqual(start, -1, 'missing sendMessage');
-  const body = page.slice(start, page.indexOf("  $('login-form')", start));
-  const api = page.slice(page.indexOf('  async function sharedApi('), page.indexOf('  function setMode('));
-  assert.ok(api.includes('await r.json()'), 'shared API calls must parse the response');
-  assert.ok(body.includes("await sharedApi('input'"), 'chat sends must use the parsed response');
-  assert.ok(body.includes('inputResultText('), 'sendMessage must map the result to a status text');
+  const start = page.indexOf('  async function sendInput()');
+  assert.notEqual(start, -1, 'missing sendInput');
+  const body = page.slice(start, page.indexOf('\n  }', start));
+  assert.match(body, /const d=await api\(`\/api\/panes\/\$\{encodeURIComponent\(pane\)\}\/input`/,
+    'chat sends must use the parsed response');
+  assert.ok(body.includes('sendResultState(d)'), 'sendInput must map the result to a status text');
+});
+
+test('the share page sends through the console, addressed to its own share', () => {
+  assert.ok(shareMode.includes('share.base + url.pathname'), 'share-mode.js must scope calls to the share');
+  assert.match(shareMode, /window\.fetch\s*=/, 'share-mode.js must re-address the console API calls');
+  assert.ok(!gate.includes('function sendMessage'), 'the password page must not carry its own chat');
 });

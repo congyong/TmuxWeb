@@ -260,6 +260,12 @@ class NeedsYouInbox:
         return {"items": [self._row(row) for row in rows],
                 "next_cursor": rows[-1]["id"] if more else None}
 
+    def has_open_request(self, pane: str) -> bool:
+        with self._lock:
+            return self._conn.execute(
+                "SELECT 1 FROM inbox WHERE pane_id=? AND resolved_at IS NULL LIMIT 1",
+                (pane,)).fetchone() is not None
+
     def unread_count(self) -> int:
         with self._lock:
             row = self._conn.execute(

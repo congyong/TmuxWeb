@@ -67,9 +67,16 @@ def console_keyboard(page, inputs):
     page.locator("#terminal-kb").tap()
     assert rows(page, "#terminal-keys") == 2
     jump = page.locator("#terminal-jump")
-    jump.evaluate("b => b.hidden = false")
-    assert jump.bounding_box()["y"] + jump.bounding_box()["height"] <= controls.bounding_box()["y"]
-    jump.evaluate("b => b.hidden = true")
+    # The terminal periodically updates this button. Measure the forced-visible
+    # geometry in one browser task before the next scroll-state update.
+    assert jump.evaluate("""button => {
+        const hidden = button.hidden;
+        button.hidden = false;
+        const box = button.getBoundingClientRect();
+        const keysTop = document.getElementById('terminal-keys').getBoundingClientRect().top;
+        button.hidden = hidden;
+        return box.height > 0 && box.bottom <= keysTop;
+    }""")
     pad = page.locator("#terminal-type")
     pad.locator('[data-type-char="q"]').tap()
     pad.get_by_label("下一组按键").tap()

@@ -21,10 +21,11 @@
 
   // fetch 没有上传进度事件：4MB 一块时块内进度是看不见的，小文件(单块)更是一直 0%。
   // 用 XHR 的 upload.onprogress 才能拿到"这一块已经发出多少字节"。
-  function sendChunk(url, blob, onSent) {
+  function sendChunk(url, blob, onSent, headers) {
     return new Promise(resolve => {
       const xhr = new XMLHttpRequest();
       xhr.open('PUT', url, true);
+      for (const [key,value] of Object.entries(headers || {})) xhr.setRequestHeader(key,value);
       xhr.responseType = 'text';
       xhr.timeout = CHUNK_TIMEOUT_MS;
       if (xhr.upload && onSent) {
@@ -71,18 +72,20 @@
     const notify = () => { if (onProgress) onProgress(offset, total); };
     // 在内网/tailnet 里就直连（更快、没有 CF 的 100MB/100s）；探测不到就保持公网
     let route = null;
-    if (window.TmuxTransfer && window.TmuxTransfer.uploadRoute) {
+    if (!options.chunkUrl && window.TmuxTransfer && window.TmuxTransfer.uploadRoute) {
       try { route = await window.TmuxTransfer.uploadRoute({pane, dir, name, size: total}); }
       catch (_error) { route = null; }
     }
     notify();
-    while (offset < total) {
+    let receipt;
+    while (offset < total || (options.chunkUrl && !receipt)) {
       const end = Math.min(offset + chunkSize, total);
       const blob = file.slice(offset, end);
       const started = performance.now();
-      const response = await sendChunk(endpoint(pane, name, dir, offset, total, tag, route), blob, sent => {
+      const url = options.chunkUrl ? options.chunkUrl(offset, total) : endpoint(pane, name, dir, offset, total, tag, route);
+      const response = await sendChunk(url, blob, sent => {
         if (onProgress) onProgress(offset + Math.min(sent, blob.size), total);
-      });
+      }, options.headers);
       if (response.networkError) {
         // 网络层失败（掉线、切后台被挂起）：同一块退避重试，不从头再来
         attempts += 1;
@@ -112,6 +115,12 @@
           if (attempts <= RETRIES) { await sleep(500 * attempts); continue; }
         }
         throw new Error(detail);
+      }
+      if (options.chunkUrl) {
+        const result=JSON.parse(response.body);
+        receipt=result.receipt;
+        if (receipt) { if (onProgress) onProgress(total,total); return {receipt}; }
+        if (end===total || result.offset!==end) throw new Error('服务器未确认附件');
       }
       attempts = 0;
       offset = end;

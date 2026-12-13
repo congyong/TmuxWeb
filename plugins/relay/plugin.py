@@ -30,7 +30,10 @@ class RelayPlugin(Plugin):
         @app.get("/api/relay/peers")
         async def relay_peers(request: Request):
             auth(request)
-            return {"peers": await asyncio.to_thread(services.collect_pane_states)}
+            peers = await asyncio.to_thread(services.collect_pane_states)
+            # Harness chats have no pane, but they are addressed by the same #N.
+            chats = ctx.manager.loaded.get("dsh") if ctx.manager.is_enabled("dsh") else None
+            return {"peers": peers + await chats.peers() if chats else peers}
 
         @app.post("/api/relay/ask")
         async def relay_ask(request: Request, payload: RelayAskRequest):

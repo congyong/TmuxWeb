@@ -1,4 +1,4 @@
-/* Only a recognized Kimi cache menu offers confirmation. The terminal owner verifies every step. */
+/* A recognized dialog whose focused row answers it offers confirmation. The terminal owner verifies every step. */
 (() => {
   const form = document.getElementById('terminal-position');
   if (!form) return;
@@ -65,12 +65,15 @@
           copy.append(description);
         }
         label.append(input, copy);
+        // The row a multi-select answer is confirmed on is reached by the submit button, not ticked.
+        if (nav.submit === i) { label.hidden = true; label.style.display = 'none'; }
         view.inputs.push(input);
         return label;
       });
       options.replaceChildren(...rows);
-      fields.querySelector('legend').textContent = nav.confirm_cache ? '选择处理方式，然后确认提交。' : '先选好，再同步到终端。最终确认在终端完成。';
-      apply.textContent = nav.confirm_cache ? '确认提交' : nav.checked ? '同步勾选到终端' : '定位到此选项';
+      fields.querySelector('legend').textContent = !nav.confirm_cache ? '先选好，再同步到终端。最终确认在终端完成。'
+        : nav.checked ? '勾选答案，然后提交。Chat 会在终端逐步核对。' : '选择一项，然后确认提交。';
+      apply.textContent = !nav.confirm_cache ? (nav.checked ? '同步勾选到终端' : '定位到此选项') : nav.checked ? '提交回答' : '确认提交';
     } else if (!view.expired && !changed(data, view.data)) {
       // A refreshed ticket for the same screen should preserve the draft and the DOM.
       view.data = data;
@@ -126,7 +129,7 @@
       if (!response.ok) throw new Error(typeof reply.detail === 'string' ? reply.detail : '定位失败，请查看终端');
       if (payload.confirm_cache && reply.pane === pane && reply.confirmed === true) {
         saved.submitted = true;
-        status.textContent = '已向 Kimi 提交选择';
+        status.textContent = '已提交选择';
         return;
       }
       if (reply.pane !== pane || reply.notice?.navigation?.identity !== data.navigation.identity) {

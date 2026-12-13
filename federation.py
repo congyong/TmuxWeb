@@ -770,6 +770,10 @@ class FedClient:
     def bot_catalog(self, refresh=False):
         return self._get("/api/fed/bots" + ("?refresh=1" if refresh else ""))
 
+    def bot_workspace(self, ident, payload):
+        path = "/api/fed/bot-workspaces/" + urllib.parse.quote(ident, safe="")
+        return self._post_once(path, json.dumps(payload).encode(), 60)
+
     def remove_bot(self, ident):
         return self._write_once("DELETE", "/api/fed/bots/" + urllib.parse.quote(ident, safe=""), None, 30)
 
@@ -778,6 +782,12 @@ class FedClient:
         if payload is None:
             return self._get(path)
         return self._post_once(path, json.dumps(payload).encode(), 30)
+
+    def harness_session(self, payload, anchor=""):
+        path = "/api/fed/harness-sessions"
+        if anchor:
+            path += "?" + urllib.parse.urlencode({"anchor": anchor})
+        return self._post_once(path, json.dumps(payload).encode(), 60)
 
     def bot_chat(self, payload, anchor=""):
         url = "/api/fed/bot-chats"

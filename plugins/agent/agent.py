@@ -126,11 +126,12 @@ import subprocess
 import sys
 import threading
 import time
+import tty
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from urllib.parse import urlparse
 
-VERSION = "1.3.0"
+VERSION = "1.3.1"
 AGENT_NAME = "tmuxweb-agent"
 HEARTBEAT_INTERVAL = 30.0
 DEFAULT_EXEC_TIMEOUT = 15.0
@@ -939,18 +940,36 @@ def run_exec(op: dict, resolver: TmuxResolver) -> dict:
                 if written is None:
                     break
                 view = view[written:]
-            proc.stdin.close()
         except (BrokenPipeError, OSError, ValueError):
             pass
+        finally:
+            try:
+                proc.stdin.close()
+            except OSError:
+                pass
 
     readers = [
         threading.Thread(target=_drain, args=(proc.stdout, "stdout"), daemon=True),
         threading.Thread(target=_drain, args=(proc.stderr, "stderr"), daemon=True),
     ]
-    for thread in readers:
-        thread.start()
     writer = threading.Thread(target=_feed_stdin, daemon=True)
-    writer.start()
+    workers = [(readers[0], proc.stdout), (readers[1], proc.stderr), (writer, proc.stdin)]
+    try:
+        for thread, _ in workers:
+            thread.start()
+    except RuntimeError as exc:
+        # Thread exhaustion after Popen must not leave a shell or tmux child alive.
+        _kill_process_group(proc)
+        for thread, stream in workers:
+            if thread.ident is None:
+                stream.close()
+            else:
+                thread.join(timeout=2)
+        try:
+            proc.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            return {"ok": False, "error": "command could not be reaped after thread startup failed"}
+        return {"ok": False, "error": f"cannot start command I/O thread: {exc}"}
 
     try:
         returncode = proc.wait(timeout=timeout)
@@ -1680,6 +1699,19 @@ def _tmux_argv(binary: str, *args: str) -> list[str]:
     return argv
 
 
+# tmux can miss pipe EOF when its parent dies before attach completes. Give
+# the client its own controlling terminal; the agent holds its sole master.
+# Check parentage *after* installing the hangup signal and acquiring the tty
+# to also cover parent death during startup. exec keeps the tracked PID.
+_CONTROL_EXEC = """import fcntl, os, signal, sys, termios
+signal.signal(signal.SIGHUP, signal.SIG_DFL)
+fcntl.ioctl(0, termios.TIOCSCTTY, 0)
+if os.getppid() != int(sys.argv[1]):
+    sys.exit(1)
+os.execvp(sys.argv[2], sys.argv[2:])
+"""
+
+
 class _ControlModeClient:
     """One persistent ``tmux -C`` client for one session, tracking
     last-%output per pane.
@@ -1705,17 +1737,18 @@ class _ControlModeClient:
     def __init__(self, tmux_path: str = "", last_output=None, lock=None) -> None:
         self._tmux_path = tmux_path
         self._proc = None
+        self._master = None
         self._reader = None
         self._lock = lock if lock is not None else threading.Lock()
         self._last_output: dict[str, float] = (
             last_output if last_output is not None else {})
         self._attached_session: str | None = None
         self._attached_at: float = 0.0
-        self._last_start_attempt: float = 0.0
+        self._last_start_attempt: float | None = None
         self._started_ok: bool = False
 
     # -- parsing (pure: unit-testable without tmux) ----------------------
-    def handle_line(self, line: str, now: float | None = None) -> None:
+    def handle_line(self, line: str, now: float | None = None, *, source=None) -> None:
         """Record one control-mode line. ``%output %N ...`` updates %N."""
         if not line.startswith("%output "):
             return
@@ -1723,6 +1756,8 @@ class _ControlModeClient:
         if len(parts) < 2 or not parts[1].startswith("%"):
             return
         with self._lock:
+            if source is not None and source is not self._proc:
+                return
             self._last_output[parts[1]] = time.time() if now is None else now
 
     def quiet_seconds(self, pane_id: str, now: float | None = None,
@@ -1764,121 +1799,107 @@ class _ControlModeClient:
 
     @property
     def available(self) -> bool:
-        return self._started_ok and self._proc is not None and self._proc.poll() is None
+        with self._lock:
+            proc = self._proc if self._started_ok else None
+        return proc is not None and proc.poll() is None
 
     @property
     def attached_session(self):
         return self._attached_session
 
     # -- lifecycle ---------------------------------------------------------
-    def _reader_loop(self) -> None:
+    def _reader_loop(self, proc) -> None:
         try:
-            assert self._proc is not None and self._proc.stdout is not None
-            for line in self._proc.stdout:
-                self.handle_line(line.rstrip("\n"))
+            assert proc.stdout is not None
+            for line in proc.stdout:
+                self.handle_line(line.rstrip("\n"), source=proc)
         except (OSError, ValueError):
             pass
         finally:
-            self._started_ok = False
+            proc.stdout.close()
+            with self._lock:
+                if self._proc is proc:
+                    self._started_ok = False
 
     def ensure_started(self, tmux_path: str = "", session: str = "") -> bool:
-        """Start the client if it is not running. Never raises.
-
-        When ``session`` is given the client spawns already attached
-        to it (``tmux -C attach-session -t <session>``): a control-mode
-        client started with no session makes tmux create a stray
-        session for it — observed on a scratch host: sessions named
-        "1", "2", "3", each with a live shell pane, surviving after
-        the client died — so an unattached start is never done when
-        the target session is known. The probe lists the sessions
-        first, and a missing target session refuses the start
-        outright instead of spawning a client that can never attach.
-        """
+        """Called under the watcher's registry lock. Each client owns one session."""
         if self.available:
-            return True
+            return self._attached_session == session
+        binary = tmux_path or self._tmux_path
         now = time.monotonic()
-        if now - self._last_start_attempt < self._RESTART_MIN_INTERVAL:
+        if not session or not binary:
+            return False
+        if self._last_start_attempt is not None and now - self._last_start_attempt < self._RESTART_MIN_INTERVAL:
             return False
         self._last_start_attempt = now
-        binary = tmux_path or self._tmux_path
-        if not binary:
+        if self._proc is not None and not self.stop():
             return False
+
+        # An explicit attach never creates a scratch session. An unknown
+        # target exits on its own; use an exact target, even for prefix names.
+        argv = _tmux_argv(binary, "-C", "attach-session", "-t", "=" + session)
         try:
-            # Only start when sessions exist: `tmux -C` on a host with
-            # no server would create a stray session of its own.
-            probe = subprocess.run(
-                _tmux_argv(binary, "list-sessions", "-F", "#{session_name}"),
-                capture_output=True, text=True, timeout=5)
-            if probe.returncode != 0 or not probe.stdout.strip():
-                return False
-            if session and session not in probe.stdout.split():
-                return False
-            argv = _tmux_argv(binary, "-C")
-            if session:
-                argv += ["attach-session", "-t", session]
-            proc = subprocess.Popen(
-                argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                stderr=subprocess.DEVNULL, text=True, bufsize=1)
-        except (OSError, subprocess.SubprocessError):
+            master, slave = os.openpty()
+            try:
+                self._master = os.fdopen(master, "wb", buffering=0)
+                tty.setraw(slave)
+                proc = subprocess.Popen(
+                    [sys.executable, "-I", "-S", "-c", _CONTROL_EXEC, str(os.getpid()), *argv],
+                    stdin=slave, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                    start_new_session=True, text=True, errors="replace", bufsize=1)
+            finally:
+                os.close(slave)
+        except OSError:
+            if self._master is not None:
+                self._master.close()
+                self._master = None
             return False
-        self._proc = proc
-        self._attached_session = session or None
-        self._attached_at = time.time() if session else 0.0
-        self._started_ok = True
-        self._reader = threading.Thread(target=self._reader_loop,
-                                        name="tmuxweb-agent-control-mode",
-                                        daemon=True)
-        self._reader.start()
-        return True
-
-    def attach(self, session_name: str) -> bool:
-        """Attach the control client to a session (quoted, no shell).
-
-        This is the fallback for a client that is alive but
-        unattached (e.g. after a detach): the normal path spawns
-        already attached (see ensure_started), so it is rarely used.
-        """
-        if not self.available or not session_name:
+        with self._lock:
+            self._proc = proc
+            self._attached_session = session
+            self._attached_at = time.time()
+            self._started_ok = True
+        try:
+            reader = threading.Thread(target=self._reader_loop, args=(proc,),
+                                      name="tmuxweb-agent-control-mode", daemon=True)
+            reader.start()
+            self._reader = reader
+        except RuntimeError:
+            self.stop()
             return False
-        if self._attached_session == session_name:
+        return self.available
+
+    def stop(self) -> bool:
+        """Reap this client before releasing its registry slot or starting another."""
+        with self._lock:
+            proc = self._proc
+            self._started_ok = False
+            self._attached_session = None
+        if proc is None:
             return True
+        if self._master is not None:
+            self._master.close()
+            self._master = None
         try:
-            assert self._proc is not None and self._proc.stdin is not None
-            import shlex as _shlex
-            self._proc.stdin.write(
-                "attach-session -t %s\n" % _shlex.quote(session_name))
-            self._proc.stdin.flush()
-        except (OSError, ValueError, BrokenPipeError):
-            return False
-        self._attached_session = session_name
-        self._attached_at = time.time()
-        return True
-
-    def stop(self) -> None:
-        proc, reader = self._proc, self._reader
-        self._proc = None
-        self._started_ok = False
-        self._attached_session = None
-        if proc is not None:
+            proc.terminate()
             try:
-                if proc.stdin is not None:
-                    proc.stdin.write("detach-client\n")
-                    proc.stdin.flush()
-            except (OSError, ValueError, BrokenPipeError):
-                pass
-            try:
-                proc.terminate()
-            except OSError:
-                pass
-            try:
+                proc.wait(timeout=1)
+            except subprocess.TimeoutExpired:
+                proc.kill()
                 proc.wait(timeout=2)
-            except (OSError, subprocess.SubprocessError):
-                try:
-                    proc.kill()
-                except OSError:
-                    pass
-        if reader is not None:
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            # Keep ownership until reaped; other sessions still respect the cap.
+            log(f"control client {proc.pid} cleanup pending: {exc}")
+            return False
+        reader = self._reader
+        if reader is None:
+            proc.stdout.close()
+        else:
             reader.join(timeout=2)
+        self._reader = None
+        with self._lock:
+            self._proc = None
+        return True
 
 
 class HostWatcher:
@@ -1942,6 +1963,8 @@ class HostWatcher:
         # client), sharing one %output dict: pane ids are server-wide
         # unique, so the dict is safe to share and a restarted client
         # keeps its predecessor's history.
+        self._controls_lock = threading.RLock()
+        self._thread_lock = threading.Lock()
         self._controls: dict[str, _ControlModeClient] = {}
         self._shared_output: dict[str, float] = {}
         self._shared_output_lock = threading.Lock()
@@ -2154,53 +2177,27 @@ class HostWatcher:
         Past the cap, no client is created and the session reads as
         no signal.
         """
-        if not session:
-            return None
-        binary = self._resolver.path if self._resolver else ""
-        client = self._controls.get(session)
-        if client is not None:
-            if not client.available:
-                if not client.ensure_started(binary, session):
-                    return None
-            if client.attached_session != session:
-                if not client.attach(session):
-                    return None
-            return client
-        if len(self._controls) >= self._max_control_clients:
-            return None
-        client = _ControlModeClient(
-            binary, last_output=self._shared_output,
-            lock=self._shared_output_lock)
-        if not client.ensure_started(binary, session):
-            return None
-        if client.attached_session != session:
-            if not client.attach(session):
-                client.stop()
+        with self._controls_lock:
+            if not session or self._stop.is_set():
                 return None
-        self._controls[session] = client
-        return client
+            client = self._controls.get(session)
+            if client is None:
+                if len(self._controls) >= self._max_control_clients:
+                    return None
+                client = _ControlModeClient(last_output=self._shared_output, lock=self._shared_output_lock)
+                self._controls[session] = client
+            binary = self._resolver.path if self._resolver else ""
+            return client if client.ensure_started(binary, session) else None
 
     def _sync_control_clients(self, sessions) -> None:
-        """Spawn clients for sessions that need one; stop the rest.
-
-        ``sessions`` is in pane order, so the cap keeps the first
-        sessions the sweep reports — the ones the server is judging
-        right now. Clients for sessions with no decision-point panes
-        are stopped, including sessions that no longer exist (they
-        drop out of the cached list-panes map within one 30s map
-        refresh), so no tmux -C process is left attached to a dead
-        session.
-        """
-        wanted: list[str] = []
-        for session in sessions:
-            if session and session not in wanted:
-                wanted.append(session)
-        for session in list(self._controls):
-            if session not in wanted:
-                self._controls[session].stop()
-                del self._controls[session]
-        for session in wanted:
-            self._ensure_control_client(session)
+        """Reap unwanted clients before reusing their slots."""
+        wanted = dict.fromkeys(session for session in sessions if session)
+        with self._controls_lock:
+            for session, client in list(self._controls.items()):
+                if session not in wanted and client.stop():
+                    del self._controls[session]
+            for session in wanted:
+                self._ensure_control_client(session)
 
     def _control_quiet(self, pane: dict, now: float) -> bool:
         """True when control mode proves this pane's screen is quiet.
@@ -2308,17 +2305,19 @@ class HostWatcher:
 
     @property
     def control_mode_available(self) -> bool:
-        return any(client.available for client in self._controls.values())
+        with self._controls_lock:
+            return any(client.available for client in self._controls.values())
 
     # -- background loop -------------------------------------------------------
     def start(self) -> None:
-        if self._thread is not None and self._thread.is_alive():
-            return
-        self._stop.clear()
-        self._thread = threading.Thread(target=self._poll_loop,
-                                        name="tmuxweb-agent-watcher",
-                                        daemon=True)
-        self._thread.start()
+        with self._thread_lock:
+            if self._thread is not None and self._thread.is_alive():
+                return
+            self._stop.clear()
+            self._thread = threading.Thread(target=self._poll_loop,
+                                            name="tmuxweb-agent-watcher",
+                                            daemon=True)
+            self._thread.start()
 
     def _poll_loop(self) -> None:
         while not self._stop.is_set():
@@ -2332,14 +2331,13 @@ class HostWatcher:
             self._stop.wait(self._poll_interval)
 
     def stop(self) -> None:
-        self._stop.set()
-        for client in list(self._controls.values()):
-            client.stop()
-        self._controls.clear()
-        thread = self._thread
-        if thread is not None:
-            thread.join(timeout=2)
-            self._thread = None
+        with self._thread_lock:
+            self._stop.set()
+            self._sync_control_clients(())
+            if self._thread is not None:
+                self._thread.join(timeout=2)
+                if not self._thread.is_alive():
+                    self._thread = None
 
 
 def native_waits(panes, home=None):

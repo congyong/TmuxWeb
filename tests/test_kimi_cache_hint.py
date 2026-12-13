@@ -55,6 +55,17 @@ class CacheHintTests(unittest.TestCase):
                 self.assertEqual("navigation" in delivered, writable)
                 self.assertEqual(len(delivered["choices"]), 4)
 
+    def test_the_message_just_sent_above_the_prompt_keeps_the_choices_usable(self):
+        # Kimi shows this prompt right after a send, with that message (or its queue row) still on screen.
+        for above in (" \x1b[1m❯ \x1b[0m继续上次的任务", "   ❯ 继续上次的任务", "❯ Compact it please"):
+            for selected in range(4):
+                menu = self.detect([" ● worked for 2h 43m", above, "", *cache_rows(selected)])
+                self.assertTrue(menu.guardable, above)
+                self.assertIn("navigation", nav.from_evidence(menu.evidence(), True))
+        # A copy of the selected row itself still cannot be told apart, so that stays view-only.
+        twin = self.detect(["   ❯ Compact and continue    one-time", "", *cache_rows(0)])
+        self.assertFalse(twin.guardable)
+
     def test_confirmation_rechecks_the_last_frame_and_refuses_other_menus(self):
         menu = self.detect(cache_rows())
         other = MenuBackend().read()

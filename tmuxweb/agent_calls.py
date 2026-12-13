@@ -285,6 +285,42 @@ class AgentCallStore:
                 (parent, time.time()-86400, limit)).fetchall()
         return [self._call(row).as_dict() for row in rows]
 
+    def sender_history(self, parent, session, first, has_more, revision=""):
+        """Recover sent chat turns independently of the short-lived delivery tracker."""
+        # Unbound legacy calls require a timestamp in the visible conversation.
+        # Explicitly bound calls may precede its first native message.
+        lower = first if first else float("inf")
+        with self._lock:
+            rows = self._connection.execute("""
+                SELECT id, created, status, progress, received_at, task_stage, return_state
+                FROM calls WHERE parent=? AND (source='message' OR wire_hash!='')
+                AND ((return_session=? AND created>=?) OR (return_session='' AND created>=?))
+                ORDER BY created DESC, id DESC LIMIT 500""",
+                (parent, session, lower if has_more else 0, lower)).fetchall()
+            digest = hashlib.sha256(json.dumps([tuple(row) for row in rows]).encode()).hexdigest()[:24]
+            if digest == revision:
+                return {"revision":digest}
+            calls = []
+            if rows:
+                ids = [row["id"] for row in rows]
+                marks = ",".join("?" for _ in ids)
+                calls = [dict(row) for row in self._connection.execute(f"""
+                    SELECT id, parent, child, created, question, status, progress, received_at,
+                           task_stage, return_state, source, (wire_hash!='' AND task_stage='') AS relay_ask
+                    FROM calls WHERE id IN ({marks}) ORDER BY created,id""", ids)]
+            return {"revision":digest, "calls":calls}
+
+    def unsettled_for(self, pane: str) -> bool:
+        """Both ends of a delegation stay awake through the async return receipt."""
+        with self._lock:
+            return self._connection.execute("""
+                SELECT 1 FROM calls WHERE (parent=? OR child=?) AND
+                (status NOT IN ('ok','error','timeout') OR
+                 (status='ok' AND (task_stage NOT IN ('','delivered','failed')
+                      OR return_state NOT IN ('','received','inline')
+                      OR (source='message' AND progress='submitted' AND received_at=0))))
+                 LIMIT 1""", (pane, pane)).fetchone() is not None
+
     def pending_recipients(self):
         with self._lock:
             return dict(self._connection.execute(

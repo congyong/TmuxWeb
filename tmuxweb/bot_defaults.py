@@ -12,6 +12,8 @@ import tomli_w
 import yaml
 from dotenv import dotenv_values
 
+from agent_skills import hermes_list
+
 
 def _read(path, parse):
     try:
@@ -162,6 +164,65 @@ def _hermes(source, target):
                 lines.append(f"{key}='{value}'\n")
         if lines:
             _write(target / ".env", "".join(lines))
+
+
+def inherit_tools(source, target, skills, mcp):
+    """Import selected tools without replacing Bot-specific entries."""
+    if not (skills or mcp):
+        return
+    host = _read(source / "config.yaml", yaml.safe_load)
+    config = target / "config.yaml"
+    bot = _read(config, yaml.safe_load)
+    additions = {}
+    if skills and ((source / "skills").is_dir() or host.get("skills")):
+        rules = host.get("skills") or {}
+        local = bot.get("skills") or {}
+        dirs = [*hermes_list(local.get("external_dirs")), str(source / "skills")]
+        for value in hermes_list(rules.get("external_dirs")):
+            dirs.append(str(source / Path(os.path.expandvars(value)).expanduser()))
+        skill_config = dict(local, external_dirs=list(dict.fromkeys(dirs)))
+        if rules.get("disabled"):
+            skill_config["disabled"] = list(dict.fromkeys([*hermes_list(local.get("disabled")), *hermes_list(rules["disabled"])]))
+        if "platform_disabled" in rules:
+            platforms = dict(local.get("platform_disabled") or {})
+            for k, values in rules["platform_disabled"].items():
+                platforms[k] = list(dict.fromkeys([*hermes_list(platforms.get(k)), *hermes_list(values)]))
+            skill_config["platform_disabled"] = platforms
+        additions["skills"] = skill_config
+    if mcp and host.get("mcp_servers"):
+        servers = bot.get("mcp_servers") or {}
+        imported = {k:v for k,v in host["mcp_servers"].items() if k not in servers}
+        additions["mcp_servers"] = {**imported, **servers}
+        if "toolsets" in host and "toolsets" not in bot:
+            additions["toolsets"] = host["toolsets"]
+        disabled = (host.get("agent") or {}).get("disabled_toolsets")
+        if disabled:
+            agent = dict(bot.get("agent") or {})
+            agent["disabled_toolsets"] = list(dict.fromkeys([*hermes_list(agent.get("disabled_toolsets")), *hermes_list(disabled)]))
+            additions["agent"] = agent
+        # Resolve the same explicitly referenced variables as the node without
+        # making the rest of the node's dotenv available to this Bot.
+        refs = set(re.findall(r"\$\{(?:env:)?([A-Za-z_][A-Za-z_0-9]*)\}", json.dumps(imported)))
+        if refs and (source / ".env").is_file():
+            values = dotenv_values(source / ".env", interpolate=False)
+            env = target / ".env"
+            existing = dotenv_values(env, interpolate=False) if env.exists() else {}
+            lines = []
+            for key in sorted(refs - existing.keys()):
+                if values.get(key) is not None:
+                    value = values[key].replace("\\", "\\\\").replace("'", "\\'")
+                    lines.append(f"{key}='{value}'\n")
+            if lines:
+                with os.fdopen(os.open(env, os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW | os.O_WRONLY, 0o600), "a") as out:
+                    out.write("\n")
+                    out.writelines(lines)
+    if any(bot.get(k) != v for k, v in additions.items()):
+        with tempfile.TemporaryDirectory(dir=target) as tmp:
+            dest = Path(tmp) / "config.yaml"
+            _write(dest, yaml.safe_dump({**bot, **additions}, allow_unicode=True, sort_keys=False))
+            if _read(config, yaml.safe_load) != bot:
+                raise ValueError("Bot 配置已变更，请刷新后重试")
+            dest.replace(config)
 
 
 def inherit_missing_hermes(source, target):

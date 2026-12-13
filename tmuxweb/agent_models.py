@@ -16,6 +16,8 @@ by harness: Claude aliases, a Codex host catalog, or configured Hermes endpoints
 # All three tables come from the providers/ registry — one place to add a
 # harness's models.
 from functools import lru_cache
+import json
+import re
 import threading
 
 import providers as _providers
@@ -95,13 +97,132 @@ def picker_only(provider: str) -> bool:
     return (provider or "").lower() in PICKER_ONLY
 
 
-def switch_command(provider: str, model: str = "", route: str = "") -> str:
+EFFORT = re.compile(r"[a-z]{2,12}")
+# What each CLI prints in answer to its model command. The first group is the model as the CLI
+# names it; Codex adds the reasoning level. Only a line that appears after the command counts.
+SWITCH_APPLIED = {
+    "codex": re.compile(r"Model changed to (\S+)(?: ([a-z]+))? for this session"),
+    "claude": re.compile(r"Set model to (.+?)\s*$"),
+}
+SWITCH_REFUSED = {
+    "codex": re.compile(r"(Model '[^']{1,80}' is unavailable\.|Unexpected argument '[^']{1,80}'\.)"),
+}
+
+
+# How often, and how many times, the pane is read for the CLI's answer to a switch.
+SWITCH_POLL, SWITCH_READS = 0.5, 10
+
+
+def codex_cache(transcript_path, home=None):
+    """The catalog file for a session: beside its rollouts, or the CLI's own before the first turn."""
+    from pathlib import Path
+    if transcript_path:
+        root = next((p.parent for p in Path(transcript_path).parents if p.name == "sessions"), None)
+        return root / "models_cache.json" if root is not None and root.is_absolute() else None
+    return (Path(home) if home else Path.home()) / ".codex/models_cache.json"
+
+
+def asks_to_confirm(provider: str, screen: str) -> bool:
+    """Claude Code asks "Switch model?" once a conversation has replies; Yes is already selected."""
+    if (provider or "").lower() != "claude":
+        return False
+    tail = [line.strip() for line in (screen or "").splitlines() if line.strip()][-10:]
+    return any(line == "Switch model?" for line in tail) and any(
+        re.match(r"❯\s*1\.\s*Yes, switch to ", line) for line in tail)
+
+
+def switch_outcome(provider: str, before: str, after: str):
+    """What the CLI answered: ("applied", model, effort), ("refused", its words, "") or None so far."""
+    for kind, table in (("applied", SWITCH_APPLIED), ("refused", SWITCH_REFUSED)):
+        pattern = table.get((provider or "").lower())
+        if pattern is None:
+            continue
+        seen = [m for line in (before or "").splitlines() if (m := pattern.search(line))]
+        found = [m for line in (after or "").splitlines() if (m := pattern.search(line))]
+        if found and (len(found) > len(seen) or not seen or found[-1].group(0) != seen[-1].group(0)):
+            last = found[-1]
+            if kind == "refused":
+                return "refused", last.group(1), ""
+            return "applied", last.group(1).strip(), (last.group(2) or "") if last.re.groups > 1 else ""
+    return None
+
+
+def alias_of(provider: str, model: str, presets) -> str:
+    """The short name a full model id answers to, such as ``sonnet`` for ``claude-sonnet-5-5``."""
+    if (provider or "").lower() != "claude" or not model:
+        return ""
+    lowered = model.lower()
+    return next((name for name in presets if name == lowered or re.search(
+        r"(^|[^a-z])%s([^a-z]|$)" % re.escape(name.lower()), lowered)), "")
+
+
+def launch_model(provider: str, argv) -> str:
+    """The model named on the command line that started the agent, if any."""
+    flags = {"claude": ("--model",), "codex": ("--model", "-m")}.get((provider or "").lower(), ())
+    argv = list(argv or [])
+    for index, word in enumerate(argv):
+        for flag in flags:
+            value = argv[index + 1] if word == flag and index + 1 < len(argv) else (
+                word[len(flag) + 1:] if word.startswith(flag + "=") else "")
+            if value and len(value) <= 80 and not value.startswith("-"):
+                return value
+    return ""
+
+
+def configured_model(provider: str, home) -> dict:
+    """The default a new session of this CLI starts with, from its own settings file."""
+    from pathlib import Path
+    home = Path(home) if home else Path.home()
+    try:
+        if provider == "claude":
+            value = json.loads((home / ".claude/settings.json").read_text(encoding="utf-8")).get("model")
+            return {"model": value} if isinstance(value, str) and 0 < len(value) <= 80 else {}
+        if provider == "codex":
+            import tomllib
+            with (home / ".codex/config.toml").open("rb") as handle:
+                data = tomllib.load(handle)
+            found = {}
+            if isinstance(data.get("model"), str) and 0 < len(data["model"]) <= 80:
+                found["model"] = data["model"]
+            if isinstance(data.get("model_reasoning_effort"), str) and EFFORT.fullmatch(data["model_reasoning_effort"]):
+                found["effort"] = data["model_reasoning_effort"]
+            return found
+    except (OSError, ValueError, ImportError):
+        pass
+    return {}
+
+
+def codex_efforts(path) -> dict:
+    """Reasoning levels each listed Codex model accepts, from the same catalog file."""
+    from pathlib import Path
+    try:
+        with Path(path).open("rb") as handle:
+            raw = handle.read(4 * 1024 * 1024 + 1)
+        models = json.loads(raw).get("models") if len(raw) <= 4 * 1024 * 1024 else None
+    except (OSError, ValueError, AttributeError):
+        return {}
+    levels = {}
+    for item in models if isinstance(models, list) else []:
+        if not isinstance(item, dict) or item.get("visibility") != "list" or not isinstance(item.get("slug"), str):
+            continue
+        names = [entry.get("effort") if isinstance(entry, dict) else entry
+                 for entry in item.get("supported_reasoning_levels") or []]
+        levels[item["slug"]] = [name for name in names if isinstance(name, str) and EFFORT.fullmatch(name)][:8]
+    return levels
+
+
+def switch_command(provider: str, model: str = "", route: str = "", effort: str = "") -> str:
     """The exact line to type into the pane.
 
     ``route`` is the provider the model belongs to: Hermes keeps several of them
     in one config and needs ``/model <id> --provider <name>`` to cross over.
+    ``effort`` is a Codex reasoning level, typed as ``--reasoning=<level>``.
     """
     provider = (provider or "").lower()
+    if effort:
+        if provider != "codex" or not EFFORT.fullmatch(effort) or not (model or "").strip():
+            raise ValueError("that reasoning level is not usable here")
+        return switch_command(provider, model) + " --reasoning=" + effort
     template = SWITCH_TEMPLATES.get(provider)
     if template is None:
         raise ValueError("this pane is not an agent: cannot switch its model")

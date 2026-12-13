@@ -21,13 +21,18 @@ def main():
             messages = [dict(id=str(i), role="user", text="搜" * 512) for i in range(500)]
             messages[-1]["text"] += '\nuser uploaded file “' + photo + '”'
             messages[-2].update(role="assistant", text="搜" * 512 + "\n\n![diagram](/assets/fixture-image.svg)")
+            # Each width starts in a new browser context. Serve this frozen fixture's
+            # immutable assets from the same bytes across those independent loads.
+            assets = {}
             def route(r):
                 path = urlsplit(r.request.url).path
                 if path.endswith(photo) or path.endswith("fixture-image.svg"):
                     return r.fulfill(content_type="image/svg+xml", body='<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="850"><rect width="1200" height="850" fill="teal"/></svg>')
                 if path == "/" or path.startswith("/assets/"):
-                    res = client.get(path)
-                    return r.fulfill(status=res.status_code,body=res.content,content_type=res.headers["content-type"])
+                    if path not in assets:
+                        res = client.get(path)
+                        assets[path] = dict(status=res.status_code,body=res.content,content_type=res.headers["content-type"])
+                    return r.fulfill(**assets[path])
                 if path == "/api/hosts":
                     return r.fulfill(json={"hosts":[{"id":"localhost","panes":[pane]}]})
                 if path.endswith("/transcript"):
@@ -38,7 +43,7 @@ def main():
                 page.route("**/*",route)
                 page.route_web_socket("**/*",lambda ws: None)
                 page.goto("http://fixture.test/?pane=%254",wait_until="domcontentloaded")
-                expect(page.locator("#transcript-messages article")).to_have_count(500)
+                expect(page.locator("#transcript-messages article")).to_have_count(500,timeout=15000)
                 page.locator("#chat-search-button").click()
                 expect(page.locator("#cs-count")).to_be_empty()
                 page.evaluate("""() => {

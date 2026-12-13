@@ -93,6 +93,9 @@ def main():
             check_host_rows(page)
             expect(page.locator('.tree-host[data-tree="nas"] > summary .tree-count')).to_have_text("待获取")
             row = page.locator('.tree-host[data-tree="localhost"]')
+            if row.get_attribute("open") is None:
+                row.locator(":scope > summary").click()
+            expect(row.locator(".tree-session").first).to_be_visible()
             row.evaluate("e => e.classList.add('stale','offline')")
             assert "缓存" in row.locator(":scope > summary .tree-count").evaluate(
                 "e => getComputedStyle(e,'::after').content")

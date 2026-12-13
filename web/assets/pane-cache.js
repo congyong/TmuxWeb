@@ -12,10 +12,14 @@
  * 总量超了按最久没用的先删。
  */
 (function () {
-  const HOSTS_KEY = 'tmuxweb.cache.hosts.v1';
-  const SKILLS_KEY = 'tmuxweb.cache.skills.v1';
-  const MODELS_KEY = 'tmuxweb.cache.models.v1';
-  const TX_PREFIX = 'tmuxweb.cache.tx.';
+  // A share page keeps its own copies: the same browser may also hold the owner's console,
+  // or another share, and neither may paint the other's panes.
+  const share = window.TmuxShare ? window.TmuxShare.slug : '';
+  const scope = share ? '.share.' + share : '';
+  const HOSTS_KEY = 'tmuxweb.cache.hosts.v1' + scope;
+  const SKILLS_KEY = 'tmuxweb.cache.skills.v1' + scope;
+  const MODELS_KEY = 'tmuxweb.cache.models.v1' + scope;
+  const TX_PREFIX = 'tmuxweb.cache.tx.' + (share ? share + '~' : '');
   const MAX_TX = 12;
   const PER_TX_CHARS = 400_000;
   const TOTAL_CHARS = 3_000_000;
@@ -79,6 +83,8 @@
       prefix: host.prefix || '',
       status: host.status || '',
       error: host.error || '',
+      chat_sessions: host.chat_sessions,
+      dsh_drafts: host.dsh_drafts,
       panes: (host.panes || []).map(pane => ({
         id: pane.id, number: pane.number, prefix: pane.prefix || '',
         session: pane.session, window: pane.window, window_name: pane.window_name,

@@ -14,6 +14,23 @@ PROVIDERS = ("codex", "claude", "hermes", "kimi")
 NAME = re.compile(r"[\w][\w.-]{0,95}")
 
 
+def hermes_list(value):
+    """Hermes accepts lists, scalar names, and lists serialized by its config CLI."""
+    if isinstance(value, str):
+        if value.lstrip().startswith("["):
+            try:
+                value = ast.literal_eval(value)
+            except (ValueError, SyntaxError):
+                pass
+        if isinstance(value, str):
+            value = [value]
+    if not isinstance(value, list) or any(not isinstance(v, str) for v in value):
+        if value is None:
+            return []
+        raise ValueError("无效的 Hermes 工具列表")
+    return [v.strip() for v in value if v.strip()]
+
+
 def roots(provider, cwd, profile_home=None):
     home = Path.home()
 
@@ -119,9 +136,22 @@ def catalog(provider, cwd, profile_home=None):
             if NAME.fullmatch(name):
                 found.setdefault(name, None)
 
-    for folder in roots(provider, cwd, profile_home):
+    folders = roots(provider, cwd, profile_home)
+    disabled = set()
+    if provider == "hermes" and profile_home:
+        # Bot profiles run on the server, which already requires PyYAML.
+        import yaml
+        profile = folders[0].parent
+        cfg = profile / "config.yaml"
+        if cfg.is_file():
+            rules = (yaml.safe_load(cfg.read_text()) or {}).get("skills") or {}
+            for entry in hermes_list(rules.get("external_dirs")):
+                folders.append(profile / Path(os.path.expandvars(entry)).expanduser())
+            disabled.update(hermes_list(rules.get("disabled")))
+            disabled.update(hermes_list((rules.get("platform_disabled") or {}).get("cli")))
+    for folder in folders:
         walk(folder, 4 if provider == "hermes" else 0)
-    return sorted(found, key=str.casefold)
+    return sorted(found.keys() - disabled, key=str.casefold)
 
 
 # Static entries are common CLI commands; a readable Hermes installation supersedes them.

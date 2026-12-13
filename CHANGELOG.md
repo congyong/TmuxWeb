@@ -1,5 +1,249 @@
 # Changelog
 
+## 0.86.0
+
+- 对话里“查看终端”的按键行，在 Ctrl+D 旁边新增 Ctrl+S（Kimi 用它把排队消息立刻送进当前这一轮）。
+
+## 0.85.0
+
+- 全屏改回一步：整个页面全屏并收起侧边栏，全屏中仍可展开侧边栏；退出全屏后侧边栏恢复原状。不再有“对话全屏 → 页面全屏”两级。
+- 设置里移除「实验性」一节（其中的「手动查看交互」开关一并移除，该功能保持默认关闭）。
+
+## 0.84.0
+
+- Kimi 正忙时直接发进去、排在 Kimi 自己队列里的消息，现在也显示在输入框上方的排队条里，带 ⚡：点一下就是 Kimi 的 Ctrl+S，立刻送进当前这一轮，不打断。Kimi 提示“这一轮结束后发出”时不显示 ⚡。
+
+## 0.83.0
+
+- 首次打开更快：终端组件（占脚本一半以上）不再挡在对话前面，改为对话显示后后台载入，或切到终端时载入。弱网（750 kbit/s、300 ms 延迟）下首条消息从约 7.6 秒降到约 4.8 秒，首屏下载从 449 KB 降到 326 KB。
+- 脚本还在下载时就先请求会话列表和当前对话，减少一次往返等待。
+- 修复：读不到会话文件位置的对话，会让浏览器不停地重复请求对话记录（每秒几十次），现在按正常间隔轮询。
+- 修复 0.82.0 引入的问题：控制台里的「设置」打不开。
+- 修复：刚打开的对话有时不出现在「最近」列表里。
+- 界面：顶栏工具改为安静的一排图标，悬停才出现底色；每条消息下的“编辑 / 复制全部”平时变淡，指向该消息时恢复；手机上会话标题占顶栏近一半宽度，不再被挤成几个字。
+
+## 0.82.0
+
+- dsh 对话的输入框现在支持 `/` 和 `@`：`/` 列出 dsh 自己的命令（如 `/compact`、`/goal`）和技能，命令直接由 dsh 执行并回显结果；`@` 列出其他 agent，选中后写入它的编号。
+- 全屏按钮现在分三步：对话全屏（只有对话）→ 页面全屏（连同左侧边栏）→ 退出全屏。不支持元素全屏的浏览器（如 iPhone）仍是两步。
+- 移除顶栏的「暂停实时刷新」按钮及其设置项和相关功能。
+
+## 0.81.0
+
+- 顶栏在 Chat / 终端切换按钮旁新增“分页栏”开关：一键收起或展开上方的会话分页，给对话和终端腾出整行高度；选择会记住，刷新后保持。
+
+## 0.80.1
+
+- 修复 Kimi 的“缓存已过期 / 压缩后继续”和切换模型确认在 Chat 里只能看、不能选的问题：刚发出的消息还显示在提示上方时，选项和确认按钮现在照常可用。
+
+## 0.80.0
+
+- Kimi 排队消息上的 ⚡ 现在用 Kimi 自己的 Ctrl+S：消息立刻送进正在跑的这一轮，不再打断它。其他 harness 的 ⚡ 仍是“打断并立刻发”。
+
+## 0.79.1
+
+- 修复在 macOS 节点（登录 shell 为 zsh）的已有 tmux 会话里新建窗口失败、提示 `zsh: <会话名>: not found` 的问题；任何 agent 和空窗口都受影响。
+
+## 0.79.0
+
+- dsh 对话现在和其他 agent 一样有 `#编号`：侧边栏、顶栏和“最近”里都显示，可以按编号或名字搜索，也出现在 agent 列表（`list_agents`）里。
+- 其他 agent 可以直接和 dsh 对话通信：`send_agent` 发给 `#编号` 会作为一条消息送进该对话，`ask_agent` 会等这一轮结束并带回它的回答。dsh 对话没有终端，所以不支持“只粘贴不发送”和带回程的委派。
+- dsh 对话会进入“最近”，可以固定，固定后双击可改显示名；点顶栏标题可以给对话改名（改的是 dsh 里的名字，两边一致）。
+
+## 0.78.0
+
+- DeepSeek Harness 的工作区和对话现在可以直接在侧边栏管理：`dsh` 行的加号添加工作区，工作区行可以新建对话、改名和移除，对话行可以改名和归档。新建的对话会立即在 Chat 打开。
+- 侧边栏的 dsh 分组改为按 dsh 自己的工作区列表和顺序显示，空工作区也会列出；已归档的对话不再出现。
+- 移除工作区只是从列表拿掉，文件夹、文件和对话记录都保留。dsh 没有删除对话的接口，所以对话是归档（可在 dsh 里恢复）；归档运行中的对话前会再确认一次。
+- dsh 对话现在能看出是否在运行：输入框上方显示当前步骤（例如“运行命令 再次运行动态参数名 JNI”），没有工具在跑时显示 thinking，结束后显示 idle；本轮做过的步骤也按顺序列在对话里，出错的步骤标红。
+- dsh 对话可以在模型菜单里切换模型，列表来自 dsh 自己的模型目录，从下一步开始生效。
+- 修复模型切换：Claude 在已有回复的对话里会先问“Switch model?”，以前命令停在这个确认上没有生效，现在会替你确认。切换后以 agent 自己的回应为准，成功才显示“已切换”并立即更新当前模型，被拒绝时显示 agent 给出的原因。
+- Codex 的模型列表在第一轮对话之前也能列出，并可以选择推理强度；当前模型在还没有回复时取启动参数或 CLI 的默认设置。
+- 注意：Claude Code 自己会把 `/model` 选中的模型存成新会话的默认模型，切换成功的提示里会说明这一点。
+- 新增 `scripts/remote_regression.sh`：把整套回归放到多核节点上并行跑（见 `docs/remote-regression.md`）。
+
+## 0.77.0
+
+- Claude Code 和 Codex 会话现在也会自动休眠和唤醒：从 TmuxWeb 新建或重启的会话，闲置 24 小时且没有待回答的提问、未发送的输入、后台任务、排队消息和已连接的终端时，进程退出并释放内存；打开 Chat 或在终端按键即恢复原会话。此前只有 Kimi 支持。手动在终端启动的会话不受影响，从 TmuxWeb 重启后才纳入。
+- 服务重启不再把休眠推迟 24 小时：谁在什么时候看过哪个 Chat 的记录现在会保存下来。此前每次发布新版本都会让所有会话重新等一整天，实际上很少有会话能休眠。
+- 休眠中的会话在 Chat 状态栏显示「已休眠 · 正在唤醒原会话」；只读分享的访客可以看历史，但不会唤醒会话。
+- 没有用 `--resume` 启动的 Claude Code 会话，以及执行过 `/clear` 的会话，Chat 现在按进程实际打开的会话读取记录，不再靠屏幕内容猜测。
+
+## 0.76.0
+
+- Chat 里可以直接回答 Claude Code 的提问：识别 Claude Code 2.1.345 的新版提问界面，单选、多选、多题都能在 Chat 选好后点「确认提交」或「提交回答」，不必再切到终端按 Enter。自定义文字回答仍在实时终端填写。
+- Kimi 切换模型时的「Switch model?」确认（新开会话 / 压缩后继续 / 保持原样 / 取消）现在会显示在 Chat 并可直接提交；默认权限模式下的缓存过期提示也能识别了。
+- 对话记录里用一条分隔线标出上下文压缩（Claude Code 和 Kimi），Claude Code 的斜杠命令显示为输入的原文，例如 `/compact`。
+
+## 0.75.0
+
+- 弱网下打开更快：带版本号的脚本和样式保存在浏览器里，再次打开不再请求；脚本、样式、页面和对话数据以 gzip 传输。网络中断时，控制台和分享页仍能打开上次的页面并显示已保存的对话，恢复后自动更新；退出登录会清除这些保存内容。
+- 分享页首屏更快：窗格列表随页面下发，访客用不到的读取不再发请求，对话在脚本下载期间就开始读取；访客终端只传输有变化的行。
+- 分享页界面调整：单个会话的分享不再显示侧栏和分页条；顶部用标签标明「可输入 / 只读 / 终端」，网络不稳定或离线时给出提示；只读分享在输入框位置说明原因。密码页重新设计，可显示密码；已结束或不存在的分享显示说明页面。
+
+## 0.74.0
+
+- 分享页改用与控制台相同的 Chat 和终端界面。会话分享按授权显示对话、模型菜单和终端；Bot 分享在侧栏列出该 Bot 的 Chat，可编辑 Soul、User、Memory，新建、改名和关闭 Chat。访客只能访问被分享的会话或 Bot；终端只显示并操作该窗格。宿主调整权限后，已打开的分享页自动更新。
+
+## 0.73.0
+
+- Bot 管理支持带有效期和可选密码的协作或只读分享。访客可按授权查看与编辑 Soul、User、Memory，在该 Bot 中创建、改名、删除 Chat，读写对话、中断和选择可用模型。删除 Bot 仅限宿主。
+
+## 0.72.0
+
+- 文件预览支持折叠和展开，保留网页交互进度；桌面可拖动左侧分隔线或用方向键调宽，并记住上次宽度。
+
+## 0.71.0
+
+- Chat 的 HTML 链接和 dsh 交付文件在预览面板中直接显示网页，支持自包含页面的脚本交互和源码切换。
+
+## 0.70.0
+
+- 新建 harness 会话、窗口和 Bot Chat 时默认完整授权，创建表单可取消勾选。Kimi 使用 Never Ask，Codex 在此模式下独立运行，跳过审批与沙箱。
+
+## 0.69.3
+
+- 路径预览卡按服务端返回的路径类型打开目录或文件；点击「打开目录」仅在文件侧栏进入该目录。
+
+## 0.69.2
+
+- 侧栏显示 dsh 名称，展开箭头与相邻会话同形同尺寸，仅颜色使用主题强调色。
+
+## 0.69.1
+
+- 主机下的会话直接滚动浏览，超大目录按会话名称区间折叠。dsh 入口使用主题强调色的 > 展开标记。
+
+## 0.69.0
+
+- 顶部会话分页保存到服务器，保留最近访问的 10 个；切回旧分页时维持原有排列。长按或右键分页可关闭左侧、右侧，或仅保留所指分页。
+
+## 0.68.0
+
+- Chat 从服务端调用账本按发送时间恢复协作卡。收到回执后保留在对话时间线，刷新和重开页面也可查看。
+
+- dsh Chat 可选择、拖入或粘贴附件，使用分块上传和重试。发送时自动引用 dsh 为当前对话签发的文件回执，支持仅发附件。
+
+## 0.67.1
+
+- 点击分页下方的当前 Chat 标题即可改名。标题和分页使用同一名称来源，确认框显示目标 pane，切换对话后会取消旧的改名。切换顶部会话分页时也保留按钮和桌面侧栏位置。
+
+## 0.67.0
+
+- 所有主题都显示顶部会话分页，可切换或关闭 Chat 和 Terminal 会话。宽屏可从分页栏打开右侧文件面板，手机可横向滑动分页。
+
+## 0.66.1
+
+- 文件预览的按钮、标题、引用和代码使用当前主题配色。dsh 和普通 Chat 共享 Markdown 与源码切换：文本默认按 Markdown 排版，代码文件显示带语言标签的可复制代码块。
+
+## 0.66.0
+
+- dsh 交付文件按原生事件列入聊天，点击后预览或下载。桌面右栏可边读文件边聊，手机使用可关闭的预览窗口。普通 Chat 可展开回复中的本地文件链接，代码、文本、图片和 PDF 复用同一预览布局。
+
+## 0.65.3
+
+- 手机 Chat 顶栏收起时，左上角保留半透明菜单键，单击即可打开侧栏。发送或收起键盘后继续显示精简视图，输入区恢复整行宽度。
+
+## 0.65.2
+
+- 手机 Chat 输入时保留「导航」入口。向上翻看历史或滑到最新消息可恢复顶栏，从消息区左侧向右滑可直接打开侧栏，输入草稿保留。
+
+## 0.65.1
+
+- 主机下的 dsh 对话默认折叠，按原生工作区分组并显示实际对话数。空白会话保留直达链接，工作目录和对话标题分别显示。
+
+## 0.65.0
+
+- dsh 原生会话归入网关所在主机的侧边栏，直接使用 Chat 的 Markdown 消息、搜索和输入框。切换及后台挂起会释放订阅，纯 Chat 会话隐藏终端入口；旧的 dsh 会话链接自动跳转。
+
+## 0.64.0
+
+- 侧边栏新增 DeepSeek Harness 入口。可浏览 dsh 原生会话和实时消息、发送文本并查看只读审批记录，支持通过已固定主机密钥的 SSH 访问网关所在节点。
+
+## 0.63.0
+
+- 本机和 SSH 主机上由 TmuxWeb 新建的原生 Kimi 会话可在连续空闲 24 小时后自动休眠，保留 pane、对话记录、模型环境和授权选项。打开 Chat 可先读原记录，再恢复同一会话；待答、活动终端、未完成的委派及缺失的判定信息阻止休眠。
+
+## 0.62.1
+
+- 节点连接器 1.3.1 串行管理同一主机的 tmux 控制客户端。并发轮询共享同一个客户端，重连和关闭会回收旧进程及管道，避免客户端长期累积。连接器意外退出时，私有控制终端挂断也会释放已挂接的客户端。
+
+## 0.62.0
+
+- 新建 tmux harness 可为本次会话选择原生完整授权。明确选择的工作目录和 Bot 分 Chat 目录使用各工具的工作区信任机制。
+
+## 0.61.0
+
+- Add authenticated per-pane hibernation assessments for Claude Code, Codex, Kimi and Hermes. Check native completion, identity, recent activity, open interactions and unsettled relay work. Report missing observations explicitly.
+
+## 0.60.2
+
+- Remember Chat or Terminal independently for each workspace pane, including federated panes and page reloads. A background terminal releases its connection and resumes in the same view when visible.
+
+## 0.60.1
+
+- Serve the Home board card detail script so tapping a result, note or alert opens its full text. Exercise the installed page's script and stylesheet URLs and the detail drawer across desktop and mobile widths.
+
+## 0.60.0
+
+- Retain the selected text when the mobile keyboard opens or the focus moves between fields. The keyboard's delayed layout adjustment scrolls only the current editor into view. Closing the keyboard keeps the last Chat message in view when following it. Tapping the jump button also keeps the editor focused in WebKit.
+
+- Preserve readable Chat history and drafts when a node returns a temporary read error. A compact retry control shows the reason and the delay before the next attempt, and supports an immediate retry from the conversation.
+- Space out repeated failed reads and stop background refreshes when the user pauses a conversation. Resuming, changing panes and a successful response reset the delay.
+- Keep a pending request clickable while a neighboring item updates. A touch that began on an expired request cannot open the replacement. Keyboard focus follows the same request or returns to the pending tab.
+- Jump to the latest Chat message without dropping an unfinished draft's selection. Activating the control with a keyboard moves reading focus to the latest message. Stack the button above the live status so both stay readable at larger text sizes.
+- Keep a restarted tmux control client available for pending-request detection when the old reader exits late. Stale output cannot reset the new attachment’s quiet timer.
+- Stop the temporary WebSocket connector before its unit-test home is removed. Running installer tests leaves the caller's configured connector alone.
+
+- Chat distinguishes a directory that is loading, unreachable, empty or waiting for a requested pane. Browse available sessions, return to a recent conversation or create a first local session. Short windows prioritize these controls over the illustration. The composer and pane connection status appear when a conversation is selected.
+- Reselecting the active Chat from its sidebar keeps its transcript and unsent draft. Slow directory polls now share an in-flight read. Focus, visibility and timer updates now share one transcript poll. Leaving a conversation cancels its pending transcript downloads, and an explicitly refreshed Chat ignores superseded responses.
+- Bot activity pages keep large groups browsable by status, preserve keyboard focus and open at the current conversation. An empty Bot offers its first Chat directly, with the same retry identity as the sidebar plus button.
+- The inbox distinguishes identical requests on different nodes, drops duplicates across pages, and shows exact times. Large fleets page through completed and running sessions without mounting every result.
+
+- Switch local and federated sessions from Chat, Home and Grid with Ctrl/Cmd+K or the switcher button. Search uses the cached directory, ranks exact pane numbers first and keeps the field and selected result stable as the inventory changes. Enter accepts a typed target even before the first deferred paint.
+- Home opens the selected Chat. Grid focuses or adds its tile. Bot chats open inside the current workspace, retain drafts and reader positions, and surface active and waiting conversations before older chats.
+- Open the user-message outline from Chat search to jump to a loaded question. Loading older history and returning to a tab at a different width keep the same message in view.
+- Dock the needs-you inbox beside Chat on wide screens, and contain keyboard focus on smaller screens. Pending-request errors can be retried without affecting results.
+- Mount expanded directory and project members on demand. All visible branches share a row budget, and pages retain keyboard access, full-directory search and Grid selection. Selecting a pane dismisses its pending or visible hover preview.
+- Reduce transcript action markup and keep copy and edit at touch size. Repeated copy preserves its label and keyboard focus. Edit places the original text in the composer.
+- Isolate relay call data between test clients so receipt workers from another case cannot affect search and delivery checks.
+
+## 0.59.0
+
+- Show live Bot chat counts and a keyboard-accessible activity view grouped by pending answers, running, idle and unknown sessions. Wide Orca workspaces dock the Needs You inbox beside Chat. Narrow screens use a drawer, and navigation motion follows the device’s reduced-motion setting.
+
+## 0.58.1
+
+- Add original coastal artwork to the Orca workspace, with a shared sidebar masthead, illustrated session tabs and a resolution-aware empty state.
+
+## 0.58.0
+
+- Add the Orca workspace as the initial appearance, with local session tabs, a docked file browser on wide screens, and a mobile drawer. Saved theme preferences still apply.
+
+## 0.57.1
+
+- Read only the selected remote pane when opening Chat or its live terminal preview. On a connector reply timeout, these reads can use pinned SSH and reuse it briefly for subsequent polls.
+
+## 0.57.0
+
+- Validate MCP relay callers before delivery. Local stdio can infer its pane, dedicated stdio clients can bind a pane, and shared HTTP tools report how to supply a missing caller.
+- Show local event times on Chat relay cards and order outgoing receipts from oldest to newest.
+
+## 0.56.3
+
+- Keep the mobile Chat transcript visible on launch and return from the background. Opening the mobile drawer after collapsing the desktop sidebar now shows its controls along with the backdrop.
+
+## 0.56.2
+
+- Refuse to archive a legacy Hermes Bot while its gateway owns the database, including when all Chat panes have closed.
+
+## 0.56.1
+
+- Keep a running Hermes Bot gateway at its original physical profile path so it can issue login tickets to new Chats. Migrate the profile after the gateway releases its runtime lock.
+
+## 0.56.0
+
+- Choose Hermes Bot skill and MCP inheritance separately, including imports into existing Bots. Bot Chat lists show conversation topics and respect manual names.
+
 ## 0.55.2
 
 - Give Hermes Bots physical named profiles so gateway restarts reuse the node runtime and preserve the Bot’s own sessions.

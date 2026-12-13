@@ -155,6 +155,47 @@ class QueueWorkerTests(unittest.TestCase):
         self.assertTrue(self.tmux.keys, "steer 必须先按中断键")
         self.assertIn("Escape", [key for _pane, key in self.tmux.keys])
 
+    def test_steering_kimi_uses_its_own_key_and_keeps_the_turn(self):
+        client = self.start()
+        self.tmux.panes[0]["provider"] = self.tmux.panes[0]["command"] = "kimi"
+        client.post("/api/panes/%254/queue", json={"text": "顺便看下日志", "mode": "steer"})
+        self.assertTrue(self.wait_for(lambda: len(self.tmux.keys) >= 2), self.tmux.keys)
+        self.assertEqual([key for _pane, key in self.tmux.keys], ["C-s", "Enter"])
+        self.assertEqual([(text, submit) for _pane, text, submit in self.tmux.sent], [("顺便看下日志", False)])
+        self.assertTrue(self.wait_for(lambda: client.get("/api/panes/%254/queue").json()["items"] == []))
+
+    KIMI_QUEUE = ("• 正在生成音频脚本\n\n" + "─" * 40 + "\n"
+                  "  ❯ tts 也用高端一些的模型\n  ❯ 再检查一下语速\n"
+                  "  ↑ to edit · %s\n" + "─" * 40 + "\n> \n")
+
+    def test_kimi_own_queue_is_read_off_its_screen(self):
+        from providers import kimi_screen
+        screen = self.KIMI_QUEUE % "ctrl-s to steer immediately"
+        self.assertEqual(kimi_screen.native_queue(screen),
+                         {"items": ["tts 也用高端一些的模型", "再检查一下语速"], "steer": True})
+        self.assertFalse(kimi_screen.native_queue(self.KIMI_QUEUE % "will send after current task")["steer"])
+        self.assertTrue(kimi_screen.native_queue(screen.replace("  ↑ to edit", "  3 queued · ↑ to edit"))["steer"])
+        # A reply that only quotes the hint, with no queue block above it, is not a queue.
+        self.assertIsNone(kimi_screen.native_queue("说明：\n  ❯ 示例\n  ↑ to edit · ctrl-s to steer immediately\n"))
+        self.assertIsNone(kimi_screen.native_queue("codex screen\n› Ask Codex"))
+
+    def test_lightning_on_kimi_own_queue_presses_its_steer_key(self):
+        client = self.start()
+        self.tmux.panes[0]["provider"] = self.tmux.panes[0]["command"] = "kimi"
+        waiting = self.KIMI_QUEUE % "will send after current task"
+        self.tmux.capture = lambda pane_id, history=500, pane=None, visible_only=False: waiting
+        listed = client.get("/api/panes/%254/queue").json()
+        self.assertEqual(listed["native"], {"items": ["tts 也用高端一些的模型", "再检查一下语速"], "steer": False})
+        self.assertEqual(client.post("/api/panes/%254/queue/native/steer").status_code, 409)
+        self.assertEqual(self.tmux.keys, [])
+        waiting = self.KIMI_QUEUE % "ctrl-s to steer immediately"
+        self.assertEqual(client.post("/api/panes/%254/queue/native/steer").json(), {"sent": 2})
+        self.assertEqual([key for _pane, key in self.tmux.keys], ["C-s"])
+        # Another harness has no such queue: nothing is read and nothing is pressed.
+        self.tmux.panes[0]["provider"] = self.tmux.panes[0]["command"] = "codex"
+        self.assertNotIn("native", client.get("/api/panes/%254/queue").json())
+        self.assertEqual(client.post("/api/panes/%254/queue/native/steer").status_code, 409)
+
     def test_the_api_refuses_empty_text_and_bad_mode(self):
         client = self.start()
         self.assertEqual(client.post("/api/panes/%254/queue", json={"text": "  "}).status_code, 422)

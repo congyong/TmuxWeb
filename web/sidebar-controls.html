@@ -18,6 +18,14 @@
     </div>
 <section id="bot-panel" aria-label="Bot" hidden>
   <button type="button" id="bot-manage"><svg class="ico" aria-hidden="true"><use href="#i-gear"/></svg>Bot 管理</button>
+  <div id="bot-activity" hidden>
+    <button type="button" id="bot-back">返回 Bot 列表</button>
+    <header class="bot-identity">
+      <span class="bot-avatar" id="bot-activity-avatar" aria-hidden="true"></span>
+      <div><h2 id="bot-activity-name"></h2><small id="bot-activity-host"></small></div>
+    </header>
+    <div id="bot-activity-rows"></div>
+  </div>
   <div id="bot-list"></div><p id="bot-status" role="status"></p>
 </section>
 <dialog id="bot-manager" aria-labelledby="bot-manager-title">
@@ -30,6 +38,20 @@
   <form id="bot-form"><h2 id="bot-title"></h2>
     <label id="bot-name-field">名称<input id="bot-name" maxlength="64" autocomplete="off"></label>
     <label id="bot-agent-field">Harness<select id="bot-agent"></select></label>
+    <div id="bot-permissions" class="bot-tool-options" hidden>
+      <label><input id="bot-full-access" type="checkbox" checked>首个 Chat 完整授权</label>
+    </div>
+    <div id="bot-tools" class="bot-tool-options" hidden>
+      <label><input id="bot-skills" type="checkbox" checked>继承主机 Skills</label>
+      <label><input id="bot-mcp" type="checkbox" checked>继承主机 MCP</label>
+    </div>
+    <div id="bot-share-options" hidden>
+      <p>链接持有人可查看此 Bot 的 Soul、User、Memory 和所有已打开的 Chat。可协作者能要求 Bot 使用其已有工具，请仅分享给信任的人。</p>
+      <label><input id="bot-share-write" type="checkbox" checked>允许编辑文档、收发消息、创建和删除 Chat</label>
+      <label>有效期<select id="bot-share-expiry"><option value="86400">1 天</option><option value="604800">7 天</option><option value="2592000">30 天</option></select></label>
+      <label>访问密码（可选）<input id="bot-share-password" type="password" maxlength="256" autocomplete="new-password"></label>
+      <div id="bot-share-result" hidden><label>分享链接<input id="bot-share-link" readonly></label><button id="bot-share-copy" type="button">复制链接</button></div>
+    </div>
     <label id="bot-doc-field"><span id="bot-doc-label"></span><textarea id="bot-text" rows="10" spellcheck="false"></textarea></label>
     <p id="bot-delete-note" hidden>删除后将从列表移除，节点保留历史文件。请先关闭该 Bot 的所有 Chat。</p>
     <p id="bot-error" role="status"></p>

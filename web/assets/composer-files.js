@@ -130,12 +130,15 @@
       const list = [...(files || [])];
       if (!list.length) return;
       if (!paneId()) { if (options.onError) options.onError('先选择一个会话再上传附件'); return; }
-      if (!directory()) { if (options.onError) options.onError('这个会话没有可用目录，无法上传附件'); return; }
+      const pane=paneId(), dir=directory();
+      const native=options.nativeUpload?.(pane);
+      if (!dir && !native) { if (options.onError) options.onError('这个会话没有可用目录，无法上传附件'); return; }
       const accepted = [];
       for (const file of list) {
+        if (native && items.length >= 32) { options.onError?.('每条消息最多 32 个附件'); break; }
         if (file.size > LIMIT) { if (options.onError) options.onError(`${file.name} 超过 ${humanSize(LIMIT)}`); continue; }
         const name = uniqueName(file.name || 'file');
-        const item = {name, size: file.size, isImage: isImage(file), pending: true,
+        const item = {name, pane, dir, native, size: file.size, isImage: isImage(file), pending: true,
           thumb: null, thumbFailed: false, file};
         items.push(item);
         accepted.push(item);
@@ -144,13 +147,14 @@
       // 缩略图并行生成：几张截图几乎同时出现
       accepted.filter(item => item.isImage).forEach(item => {
         thumbnail(item.file).then(result => {
+          if (!items.includes(item)) { if (result) URL.revokeObjectURL(result.url); return; }
           item.thumb = result ? result.url : null;
           item.thumbBlob = result ? result.blob : null;
           item.thumbFailed = !result;
           render();
         });
       });
-      for (const item of accepted) await push(item);
+      for (const item of accepted) if(items.includes(item)) await push(item);
     }
 
     async function push(item) {
@@ -160,8 +164,8 @@
       render();
       try {
         if (!window.TmuxUpload) throw new Error('上传模块未加载');
-        await window.TmuxUpload.upload({
-          pane: paneId(), dir: directory(), name: item.name, file: item.file,
+        const result = await window.TmuxUpload.upload({
+          ...item.native?.(item), pane: item.pane, dir: item.dir, name: item.name, file: item.file,
           onProgress: (done, total) => {
             item.progress = total ? done / total : 0;
             item.sent = done;
@@ -170,14 +174,18 @@
           },
         });
         item.pending = false;
-        item.url = endpoint(item.name, 'download');
-        item.onDisk = true;
-        pushThumb(item);
+        if (!items.includes(item)) return;
+        if (item.native) item.receipt=result.receipt;
+        else {
+          item.url = endpoint(item.name, 'download');
+          item.onDisk = true;
+          pushThumb(item);
+        }
       } catch (error) {
         // 失败不再静默删掉：留一条"点这里重试"，已经上传的块在服务端 .part 里
         item.pending = false;
         item.failed = true;
-        if (options.onError) options.onError(`附件上传失败：${error.message}`);
+        if (items.includes(item) && options.onError) options.onError(`附件上传失败：${error.message}`);
       }
       render();
     }
@@ -188,7 +196,7 @@
       if (!item.thumbBlob || !window.TmuxUpload || !paneId()) return;
       try {
         await window.TmuxUpload.upload({
-          pane: paneId(), dir: directory() + '/.thumbs',
+          pane: item.pane, dir: item.dir + '/.thumbs',
           name: item.name.replace(/\.[^.]+$/, '') + '.jpg',
           file: new File([item.thumbBlob], 'thumb.jpg', {type: 'image/jpeg'}),
         });
@@ -232,7 +240,7 @@
     }
 
     function prompt() {
-      const names = items.filter(item => !item.pending).map(item => item.name);
+      const names = items.filter(item => !item.pending && !item.failed).map(item => item.name);
       return names.length ? `user uploaded file “${names.join(' & ')}”` : '';
     }
 
@@ -335,6 +343,21 @@
     syncButton();
     render();
     return {add, remove, clear, take, restore, discard, prompt, render, syncButton,
+      snapshot: () => items.slice(),
+      invalidate(sent) {
+        for (const item of sent) if(items.includes(item)) {
+          item.failed=true; item.receipt=null; item.token=null;
+        }
+        render();
+      },
+      consume(sent) {
+        for (const item of sent) {
+          const index=items.indexOf(item);
+          if (index>=0) { items.splice(index,1); discard([item]); }
+        }
+        render();
+      },
+      blocked: () => items.some(item => item.pending || item.failed),
       count: () => items.length,
       pending: () => items.some(item => item.pending)};
   }

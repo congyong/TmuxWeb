@@ -1,10 +1,12 @@
 """Settings: rotating the console password and exporting configuration."""
 from __future__ import annotations
 
+import re
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from urllib.parse import unquote
 from unittest.mock import patch
 
 HERE = Path(__file__).resolve().parent
@@ -204,7 +206,12 @@ class SettingsPageWiringTests(unittest.TestCase):
         page = self.console_surface("/?pane=%251")
         self.assertIn('<symbol id="i-copy" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.7"', page)
         self.assertIn('rect x="1.9" y="5.7"', page)
-        self.assertIn('<svg class="ico"><use href="#i-copy"/></svg><span class="btn-label">复制全部</span>', page)
+        # Long transcripts paint the same glyph from CSS, once for every button.
+        self.assertRegex(page, r'<button class="msg-copy"[^>]+data-msg-copy=[^>]*>复制全部</button>')
+        glyph = re.search(r'\[data-msg-copy\] \{--message-glyph:url\("data:image/svg\+xml,([^"]+)', page)
+        self.assertIsNotNone(glyph)
+        symbol = page.split('<symbol id="i-copy" viewBox="0 0 24 24">', 1)[1].split('</symbol>', 1)[0]
+        self.assertIn(symbol.replace('"', "'").replace('currentColor', 'black'), unquote(glyph[1]))
         self.assertNotIn("ico-mask", page)
         self.assertEqual(self.client.get("/assets/ic-copy.png").status_code, 404)
         preview = self.client.get("/preview?pane=%254").text
@@ -242,14 +249,14 @@ class SettingsPageWiringTests(unittest.TestCase):
         # 子节点(让别人接入) / 添加子节点 / 修改密码 / 直连地址 / 导入导出 / 插件 / 主题
         # —— every one of them starts collapsed
         # 又多了「公网地址（零配置）」一行
-        self.assertEqual(script.count('class="ts-row"'), 9, '一级「实验性」+ 暂停刷新 + 公网地址')
+        self.assertEqual(script.count('class="ts-row"'), 7, '公网地址；「实验性」一节已移除')
         self.assertIn("/api/system/addresses", script)
         self.assertIn('id="ts-direct-panel"', script)
         # Chat 的交互显示方式在控制台内选择
-        self.assertIn('id="ts-lab-toggle"', script)
+        self.assertNotIn('ts-lab', script)
+        self.assertNotIn('实验性', script)
         self.assertNotIn('id="ts-prompt-toggle"', script)
-        self.assertIn('id="ts-pause-toggle"', script)
-        self.assertIn("toggleSubsection", script)
+        self.assertNotIn('ts-pause', script)
         # 从设置进服务器管理，回来要回设置
         self.assertIn('/hosts?from=settings', script)
         # 下载线路可以自己选：默认走当前页面（CF），想走直连再打开

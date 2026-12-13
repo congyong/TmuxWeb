@@ -21,9 +21,10 @@ import subprocess
 import time
 
 import terminal_selection
+import providers
 from terminal_selection import cursor_frame_args
 from tmuxweb import agent_status
-from tmuxweb import agent_catalog
+from tmuxweb import agent_catalog, hibernation, sleep_bundle, sleep_owner
 import tempfile
 import shlex
 import logging
@@ -1147,7 +1148,7 @@ def parse_tmux_panes(raw: str, host_id: str, separator: str = FIELD_SEPARATOR) -
     panes = []
     for line in raw.splitlines():
         fields = line.split(separator)
-        if len(fields) not in (12, 13, 14, 15, 16):
+        if len(fields) not in (12, 13, 14, 15, 16, 17, 19):
             continue
         pane_id, target, session, window, window_name, index, command, title, path, active, width, height = fields[:12]
         activity = fields[12] if len(fields) > 12 else ""
@@ -1161,9 +1162,16 @@ def parse_tmux_panes(raw: str, host_id: str, separator: str = FIELD_SEPARATOR) -
             "active": active == "1", "width": int(width), "height": int(height),
             "activity": int(activity) if str(activity).isdigit() else 0,
             **({"pane_pid": pane_pid} if pane_pid else {}),
-            **({"script_signal": fields[14]} if len(fields) in (15, 16) and script_report(fields[14], pane_pid) else {}),
-            **({"custom_name": fields[15].strip()} if len(fields) == 16 and fields[15].strip() else {}),
+            **({"script_signal": fields[14]} if len(fields) >= 15 and script_report(fields[14], pane_pid) else {}),
+            **({"custom_name": fields[15].strip()} if len(fields) >= 16 and fields[15].strip() else {}),
         })
+        if len(fields) == 19 and fields[16].startswith("kimi/") and re.fullmatch(r"[0-9a-f]{64}", fields[17]):
+            sid = fields[16][5:]
+            if not sid or sleep_owner.SESSION.fullmatch(sid):
+                panes[-1].update(sleep_owner="kimi", sleep_build=fields[17],
+                                 sleep_controller=fields[18])
+                if sid:
+                    panes[-1]["sleep_session"] = sid
     return panes
 
 
@@ -1867,7 +1875,7 @@ class SSHRunner:
         return completed.stdout.decode(errors="replace")
 
     def create_session(self, name: str, path: str = "", command: list[str] | None = None,
-                       create_dir: bool = True, keep_open: bool = True, *, in_session: str = "") -> dict:
+                       create_dir: bool = True, keep_open: bool = True, *, in_session: str = "", trust_agent: str = "") -> dict:
         """Start a detached tmux session on the remote host.
 
         A missing directory is created when ``create_dir`` is set (the default):
@@ -1894,10 +1902,15 @@ class SSHRunner:
             target = ""
         args = (["new-window", "-d", "-P", "-F", "#{pane_id}", "-t", f"={in_session}:", "-n", name]
                 if in_session else ["new-session", "-d", "-s", name])
-        session = f"{tmux} {shlex.join(args)}{target}"
+        # zsh (the login shell on macOS) expands a bare ``=name`` word to that command's
+        # path and fails with "name: not found", so the exact-match target is always quoted.
+        words = " ".join("'%s'" % word if word.startswith("=") and "'" not in word else shlex.quote(word)
+                         for word in args)
+        session = f"{tmux} {words}{target}"
         if command:
-            shell_text = (agent_catalog.with_keep_open(command) if keep_open
-                          else agent_catalog.render(command))
+            supervisor = self.sleep_supervisor(command)
+            shell_text = agent_catalog.session_shell(command, keep_open, trust_agent, directory, remote=True,
+                                                    supervisor=supervisor)
             session += f" {shlex.quote(shell_text)}"
         pieces.append(session)
         completed = self.run(" && ".join(pieces))
@@ -1988,13 +2001,18 @@ class SSHRunner:
         return agent_catalog.parse_probe(completed.stdout.decode(errors="replace"))
 
     @staticmethod
-    def _list_panes_command() -> str:
-        fmt = FIELD_SEPARATOR.join([
+    def _pane_format() -> str:
+        return FIELD_SEPARATOR.join([
             "#{pane_id}", "#{session_name}:#{window_index}.#{pane_index}", "#{session_name}",
             "#{window_index}", "#{window_name}", "#{pane_index}", "#{pane_current_command}",
             HARNESS_TITLE_FORMAT, "#{pane_current_path}", "#{pane_active}", "#{pane_width}", "#{pane_height}",
-            "#{window_activity}", "#{pane_pid}", "#{@tmuxweb_status}", "#{@tmuxweb_name}",
+            "#{window_activity}", "#{pane_pid}", "#{@tmuxweb_status}", "#{@tmuxweb_name}", "#{@tmuxweb_sleep}",
+            "#{@tmuxweb_sleep_build}", "#{@tmuxweb_sleep_controller}",
         ])
+
+    @staticmethod
+    def _list_panes_command() -> str:
+        fmt = SSHRunner._pane_format()
         # 一次 SSH 同时取 pane 列表和进程表：进程表用来认出「被 shell 包着启动」的
         # agent（tmux 报的前台命令是 zsh，实际里面跑着 codex）。
         return (
@@ -2007,8 +2025,27 @@ class SSHRunner:
         panes = parse_tmux_panes(pane_text, self.host["id"])
         table = transcript_reader.parse_process_table(process_text)
         for pane in panes:
-            pane["provider"] = transcript_reader.provider_for_pane(pane, table)
+            pane["provider"] = (pane.get("sleep_owner") if pane.get("sleep_session") else
+                                transcript_reader.provider_for_pane(pane, table))
         return panes
+
+    def chat_pane(self, pane_id: str) -> dict:
+        """Look up one live pane without transferring unrelated processes."""
+        if not PANE_ID_RE.fullmatch(pane_id):
+            raise ValueError("invalid pane id")
+        command = "${TMUX_BIN:-tmux} " + shlex.join(["display-message", "-p", "-t", pane_id, self._pane_format()])
+        result = self.run(command, timeout=self.probe_timeout)
+        if result.returncode:
+            raise RuntimeError(result.stderr.decode(errors="replace").strip() or "remote tmux lookup failed")
+        panes = self._parse_list_output(result.stdout.decode(errors="replace"))
+        if len(panes) != 1 or panes[0]["pane_id"] != pane_id:
+            raise KeyError(pane_id)
+        pane = panes[0]
+        if not pane["provider"] and pane.get("pane_pid"):
+            processes = self.run("ps -A -o pid=,ppid=,args=", timeout=self.probe_timeout)
+            table = transcript_reader.parse_process_table(processes.stdout.decode(errors="replace"))
+            pane["provider"] = transcript_reader.provider_for_pane(pane, table)
+        return pane
 
     def list_panes(self, timeout: int = 15) -> list[dict]:
         completed = self.run(self._list_panes_command(), timeout=timeout)
@@ -2179,6 +2216,21 @@ print(json.dumps([{"id":[s,r],"title":t,"detail":d} for s,r,t,d in rows]))
             return []
         return agent_models.codex_catalog(state.get("primary"), runner=self)
 
+    def sleep_supervisor(self, command):
+        # The host-side probe certifies Kimi only; other harnesses sleep on the node that runs them.
+        if hibernation.supports_launch(command, ("kimi",)):
+            archive = sleep_bundle.install(self)
+            if archive:
+                return ["python3", "-I", archive, "own", self.host["id"], "kimi",
+                        json.dumps(providers.get("kimi").resume_template)]
+        return []
+
+    def wake_sleeping(self, pane):
+        return sleep_bundle.invoke(self, pane, "wake")
+
+    def park_idle(self, pane):
+        return sleep_bundle.invoke(self, pane, "park", self.host["id"])
+
     def transcript(self, pane_id: str, limit: int = 200, refresh: bool = False, pane: dict | None = None) -> dict:
         """Pull a remote transcript's bytes and parse them here, like scp + local parse.
 
@@ -2187,6 +2239,8 @@ print(json.dumps([{"id":[s,r],"title":t,"detail":d} for s,r,t,d in rows]))
         """
         if not PANE_ID_RE.fullmatch(pane_id):
             raise ValueError("invalid pane id")
+        if pane and pane.get("sleep_session"):
+            return sleep_bundle.invoke(self, pane, "read", pane["sleep_session"], limit)
         limit = max(1, min(int(limit), 1000))
         host_id = self.host.get("id") or ""
         key = (host_id, pane_id, limit)
@@ -2892,7 +2946,8 @@ print(json.dumps([{"id":[s,r],"title":t,"detail":d} for s,r,t,d in rows]))
 
     def restart_resume(self, pane_id, argv, pane=None, term_wait=None):
         from tmuxweb import pane_restart
-        args = pane_restart.guarded_respawn(pane_id, pane["pane_pid"], argv, self.probe_agents())
+        args = pane_restart.guarded_respawn(pane_id, pane["pane_pid"], argv, self.probe_agents(),
+                                             supervisor=self.sleep_supervisor(argv))
         completed = self.run('${TMUX_BIN:-tmux} ' + shlex.join(args), timeout=self.probe_timeout)
         if completed.returncode:
             raise RuntimeError("远端 tmux 无法重启窗格")
@@ -2910,7 +2965,7 @@ print(json.dumps([{"id":[s,r],"title":t,"detail":d} for s,r,t,d in rows]))
             return
         sent = " ".join(shlex.quote(key) for key in keys)
         command = f"${{TMUX_BIN:-tmux}} send-keys -t {shlex.quote(pane_id)} {sent}"
-        completed = self.run(command)
+        completed = self.run(sleep_bundle.input_guard(pane_id) + command)
         if completed.returncode != 0:
             raise RuntimeError(completed.stderr.decode(errors="replace").strip() or "remote key send failed")
 
@@ -2999,7 +3054,7 @@ print(json.dumps([{"id":[s,r],"title":t,"detail":d} for s,r,t,d in rows]))
         clear = f"{tmux} send-keys -t {target} C-u; sleep 0.05; " if submit else ""
         command = (clear + f"{tmux} load-buffer -b {name} -; "
                    f"{tmux} paste-buffer -p -b {name} -d -t {target}")
-        completed = self.run(command, input_bytes=text.encode())
+        completed = self.run(sleep_bundle.input_guard(pane_id) + command, input_bytes=text.encode())
         if completed.returncode != 0:
             raise RuntimeError(completed.stderr.decode(errors="replace").strip() or "remote send failed")
         if not submit:

@@ -8,7 +8,7 @@
  */
 (() => {
   const state = {
-    hosts: [], states: new Map(), needs: new Map(), favorites: new Set(), open: new Set(), collapsed: false, hooks: {},
+    hosts: [], states: new Map(), needs: new Map(), favorites: new Set(), activePanes: new Set(), open: new Set(), collapsed: false, hooks: {},
   };
 
   const $ = id => document.getElementById(id);
@@ -26,12 +26,17 @@
     return response.json();
   }
 
-  function treeDetails(key, label, children, count, pad, tail) {
+  const treePages = new Map();
+  let lastTreeMarkup;
+  function pageRows(key, rows, render, budget=120, level='panes', expanded=null) {
+    return window.TmuxSidebar.pageRows?.(key, rows, render, treePages, budget, level, expanded) ?? rows.map(row => render(row,budget)).join('');
+  }
+  function treeDetails(key, label, children, count, pad, tail, dshRoot=false) {
     const open = query || state.open.has(key) ? ' open' : '';
-    return `<details data-tree="${esc(key)}"${open}><summary><span class="caret">▶</span>`
+    return `<details data-tree="${esc(key)}"${open}${dshRoot?' data-dsh-root':''}><summary${dshRoot?' title="dsh"':''}><span class="caret">▶</span>`
       + `<span class="tree-label" style="padding-left:${pad}px">${esc(label)}</span>`
       + `<span class="tree-count">${count}</span>${tail || ''}</summary>`
-      + `<div class="tree-children">${children}</div></details>`;
+      + `<div class="tree-children">${open ? children() : ''}</div></details>`;
   }
 
   function paneRow(pane, projectHost = null) {
@@ -43,7 +48,7 @@
     const need = state.needs.get(pane.id);
     const badge = need
       ? `<span class="tneed" title="等你回答：${esc((need.title || '').trim() || '菜单') }">等你</span>` : '';
-    return `<button class="tpane${need ? ' needs-you' : ''}" data-pane="${esc(pane.id)}" title="${esc(ref ? title+' · '+ref : pane.path || '')}">`
+    return `<button class="tpane${need ? ' needs-you' : ''}${state.activePanes.has(pane.id) ? ' in-grid' : ''}" data-pane="${esc(pane.id)}" title="${esc(ref ? title+' · '+ref : pane.path || '')}">`
       + `<span class="trow"><span class="tstate ${esc(status)}"></span><span class="tname">${esc(name)}</span>${ref ? `<small class="project-ref">${esc(ref)}</small>` : ''}${badge}`
       + `<span class="tstar ${starred ? 'on' : ''}" data-star="${esc(pane.id)}" role="button" tabindex="-1"`
       + ` title="${starred ? '取消收藏' : '收藏到主页'}">`
@@ -52,8 +57,9 @@
   }
 
   let projects = null, projectError = '', loadingProjects = false;
-  let projectView = false, query = '';
+  let projectView = false, query = '', expandNewProjects = false;
   function selectView(on) {
+    if (projectView !== on) expandNewProjects = false;
     projectView = on;
     try { localStorage.setItem('tw-project-view', on ? '1' : '0'); } catch {}
     $('host-view').setAttribute('aria-pressed', String(!on && $('bot-panel').hidden));
@@ -68,6 +74,10 @@
     try {
       const result = await api('/api/pane-projects');
       projects = {names: result.names || [], memberships: new Map(Object.entries(result.memberships || {}))};
+      if (projectView && expandNewProjects) {
+        for (const name of ['', ...projects.names]) state.open.add('project:'+name);
+        saveOpen();
+      }
       projectError = '';
     } catch (error) { projectError = error.message; }
     finally { loadingProjects = false; if (projectView) renderTree(); }
@@ -75,47 +85,74 @@
   function renderTree() {
     const tree = $('tree');
     if (!tree) return;
-    const hosts = query ? state.hosts.map(host => ({...host, panes: (host.panes || []).filter(pane =>
-      [host.id, host.name, pane.id, pane.session, pane.title, pane.custom_name, pane.path, pane.command,
-       pane.number && '#'+pane.number].filter(Boolean).join(' ').toLowerCase().includes(query))})).filter(h => h.panes.length) : state.hosts;
+    const update = html => {
+      if (lastTreeMarkup === html) return;
+      const focused = document.activeElement;
+      const key = focused?.closest('details[data-tree]')?.dataset.tree;
+      const pane = focused?.closest('[data-pane]')?.dataset.pane;
+      const scrollTop = tree.scrollTop;
+      tree.innerHTML = html;
+      lastTreeMarkup = html;
+      if (key !== undefined) {
+        const group = tree.querySelector(`details[data-tree="${CSS.escape(key)}"]`);
+        const row = pane && group?.querySelector(`button[data-pane="${CSS.escape(pane)}"]`);
+        (row || group?.firstElementChild)?.focus({preventScroll:true});
+      }
+      tree.scrollTop = scrollTop;
+    };
+    const matches=(pane,host)=>[host.id,host.name,pane.id,pane.session,pane.title,pane.custom_name,
+      pane.workspace,pane.path,pane.command,pane.number && '#'+pane.number].filter(Boolean).join(' ').toLowerCase().includes(query);
+    const hosts=query?state.hosts.map(host=>({...host,panes:(host.panes||[]).filter(p=>matches(p,host)),
+      chat_sessions:(host.chat_sessions||[]).filter(p=>matches(p,host))})).filter(h=>h.panes.length||h.chat_sessions.length):state.hosts;
     if (projectView) {
-      if (!projects) { tree.textContent = projectError || '正在读取项目…'; return; }
+      if (!projects) { update(esc(projectError || '正在读取项目…')); return; }
       const groups = window.TmuxSidebar.projectGroups(hosts, query ? [] : projects.names, projects.memberships);
-      tree.innerHTML = groups.map(([name, members]) => treeDetails('project:'+name, name || '未归入项目',
-        members.map(({pane,host}) => paneRow(pane,host)).join(''), members.length, 0)).join('');
-      if (!groups.length) tree.textContent = query ? '没有匹配的会话' : '还没有项目';
+      update(pageRows('/projects',groups,([name,members],memberBudget) => {
+        const key = 'project:' + name;
+        return treeDetails(key, name || '未归入项目',
+          () => pageRows(key, members, ({pane,host}) => paneRow(pane,host),memberBudget), members.length, 0);
+      },120,'projects',([name]) => query || state.open.has('project:'+name)) || (query ? '没有匹配的会话' : '还没有项目'));
       return;
     }
-    if (query && !hosts.length) { tree.textContent = '没有匹配的会话'; return; }
+    if (query && !hosts.length) { update('没有匹配的会话'); return; }
     if (!hosts.length) {
-      tree.innerHTML = '<div class="empty" style="margin:10px;padding:14px;font-size:12px">还没有会话</div>';
+      update('<div class="empty" style="margin:10px;padding:14px;font-size:12px">还没有会话</div>');
       return;
     }
-    tree.innerHTML = hosts.map(host => {
+    function sessionRows(host,hostBudget) {
       const sessions = new Map();
       for (const pane of host.panes || []) {
-        const skey = pane.session || 'default';
-        if (!sessions.has(skey)) sessions.set(skey, new Map());
-        const windows = sessions.get(skey), wkey = `${pane.window}:${pane.window_name || ''}`;
+        const session = ownerSession(pane);
+        if (!sessions.has(session)) sessions.set(session, new Map());
+        const windows = sessions.get(session), wkey = `${pane.window}:${pane.window_name || ''}`;
         if (!windows.has(wkey)) windows.set(wkey, []);
         windows.get(wkey).push(pane);
       }
-      const sessionHtml = [...sessions].map(([session, windows]) => {
-        const windowHtml = [...windows].map(([wkey, panes]) => {
-          const first = panes[0];
+      const chats=window.TmuxSidebar.dshTree?.(host,host.chat_sessions||[],hostBudget,treePages,
+        key=>query||state.open.has(key),(key,label,count,children,dshRoot)=>treeDetails(key,label,children,count,4,'',!!dshRoot),
+        p=>`<a class="tpane dsh-row" href="/?pane=${encodeURIComponent(p.id)}&amp;mode=chat">${p.number?`<span class="pane-num">#${esc(p.number)}</span>`:''}<span>${esc(p.title)}</span></a>`)||'';
+      return chats + pageRows(host.id, [...sessions], ([session, windows],sessionBudget) => {
+        const key = host.id + '/' + session;
+        return treeDetails(key, session, () => pageRows(key, [...windows], ([wkey, panes],windowBudget) => {
+          const first = panes[0], windowKey = key + '/' + wkey;
           const label = `${first.window ?? ''}${first.window_name ? ': ' + first.window_name : ''}`;
-          // 等你的 pane 置顶：同窗口内 needs_input 在前，其余保持原顺序。
-          const ordered = [...panes].sort((a, b) =>
-            (state.needs.has(b.id) ? 1 : 0) - (state.needs.has(a.id) ? 1 : 0));
-          return treeDetails(`${host.id}/${session}/${wkey}`, label, ordered.map(pane => paneRow(pane)).join(''), panes.length, 8);
-        }).join('');
-        return treeDetails(`${host.id}/${session}`, session, windowHtml, `${windows.size}`, 4);
-      }).join('');
+          return treeDetails(windowKey, label, () => {
+            const ordered = [...panes].sort((a, b) => Number(state.needs.has(b.id)) - Number(state.needs.has(a.id)));
+            return pageRows(windowKey, ordered, pane => paneRow(pane),windowBudget);
+          }, panes.length, 8);
+        },sessionBudget,'windows',([wkey]) => query || state.open.has(key+'/'+wkey)), windows.size, 4);
+      },hostBudget,'sessions',([session]) => query || state.open.has(host.id+'/'+session));
+    }
+    update(pageRows('/hosts',hosts,(host,hostBudget) => {
       const tail = `<button class="trefresh" type="button" data-refresh-host="${esc(host.id)}"`
         + ` title="刷新这台主机" aria-label="刷新主机"><svg class="ico"><use href="#i-refresh"/></svg></button>`;
-      return treeDetails(host.id, host.name || host.id, sessionHtml, (host.panes || []).length, 0, tail);
-    }).join('');
+      return treeDetails(host.id, host.name || host.id, () => sessionRows(host,hostBudget), (host.panes || []).length+(host.chat_sessions||[]).length, 0, host.kind==='chat'?'':tail);
+    },120,'hosts',host => query || state.open.has(host.id)));
+  }
 
+  function ownerSession(pane) {
+    const parts = pane.id.split('~'), session = pane.session || 'default';
+    return parts.length === 3 ? parts[1] + '/' + session : session;
   }
 
   function saveOpen() {
@@ -130,23 +167,26 @@
   }
 
   function treeKeys() {
-    if (projectView && projects) return window.TmuxSidebar.projectGroups(state.hosts, projects.names, projects.memberships).map(([name]) => 'project:'+name);
+    if (projectView) return projects ? window.TmuxSidebar.projectGroups(state.hosts, projects.names, projects.memberships).map(([name]) => 'project:'+name) : [];
     const keys = [];
     for (const host of state.hosts) {
-      keys.push(host.id);
+      keys.push(host.id,...(window.TmuxSidebar.dshKeys?.(host)||[]));
       for (const pane of host.panes || []) {
-        keys.push(`${host.id}/${pane.session}`);
-        keys.push(`${host.id}/${pane.session}/${pane.window}:${pane.window_name || ''}`);
+        keys.push(`${host.id}/${ownerSession(pane)}`);
+        keys.push(`${host.id}/${ownerSession(pane)}/${pane.window}:${pane.window_name || ''}`);
       }
     }
     return keys;
   }
 
+  let dshRetry;
   async function loadHosts() {
     try {
       if (projectView) loadProjects();
       const data = await api('/api/hosts');
-      state.hosts = data.hosts || [];
+      state.hosts = [...(data.hosts || []), ...(data.chat_hosts || [])];
+      clearTimeout(dshRetry);
+      if(data.dsh_pending)dshRetry=setTimeout(loadHosts,1500);
       window.TmuxSidebar.setHosts(state.hosts);
       renderTree();
       if (window.TmuxRecents) TmuxRecents.setHosts(state.hosts);
@@ -155,6 +195,7 @@
       loadFavorites().catch(() => {});
     } catch (error) {
       const tree = $('tree');
+      if (tree) lastTreeMarkup = null;
       if (tree) tree.innerHTML = `<div class="empty" style="margin:10px;padding:14px;font-size:12px">${esc(error.message)}</div>`;
     }
   }
@@ -163,6 +204,7 @@
     try {
       const data = await api('/api/panes/status');
       state.states = new Map((data.panes || []).map(item => [item.id, item.status]));
+      window.TmuxBotSidebar?.setStates(data.panes || []);
       const needs = new Map((data.panes || [])
         .filter(item => item.needs_input && item.prompt)
         .map(item => [item.id, item.prompt]));
@@ -251,20 +293,29 @@
     const tree = $('tree');
     $('host-view').onclick = () => selectView(false);
     $('project-view').onclick = () => selectView(true);
-    $('pane-search').oninput = event => { query = event.target.value.trim().toLowerCase(); renderTree(); };
+    $('pane-search').oninput = event => { query = event.target.value.trim().toLowerCase(); treePages.clear(); renderTree(); };
     let savedView = false;
     try { savedView = localStorage.getItem('tw-project-view') === '1'; } catch {}
     selectView(savedView);
     tree?.addEventListener('toggle', event => {
       if (query || !tree.contains(event.target)) return;
       const details = event.target.closest('details[data-tree]');
-      if (!details) return;
+      if (!details || details.open === state.open.has(details.dataset.tree)) return;
+      if (projectView) expandNewProjects = false;
       if (details.open) state.open.add(details.dataset.tree);
       else state.open.delete(details.dataset.tree);
       saveOpen();
+      renderTree();
     }, true);
 
     tree?.addEventListener('click', event => {
+      const range = event.target.closest('[data-session-range]');
+      if (range) { window.TmuxSidebar.toggleSessionRange(range,treePages,tree,renderTree); return; }
+      const pageButton = event.target.closest('.tree-page button');
+      if (pageButton) {
+        window.TmuxSidebar.changeTreePage?.(pageButton, treePages, tree, renderTree);
+        return;
+      }
       const star = event.target.closest('[data-star]');
       if (star) { event.preventDefault(); event.stopPropagation(); toggleStar(star.dataset.star); return; }
       const refresh = event.target.closest('[data-refresh-host]');
@@ -273,8 +324,8 @@
       if (row && state.hooks.onPane) state.hooks.onPane(row.dataset.pane, row);
     });
 
-    $('tree-expand')?.addEventListener('click', () => { state.open = new Set(treeKeys()); saveOpen(); renderTree(); });
-    $('tree-collapse')?.addEventListener('click', () => { state.open = new Set(); saveOpen(); renderTree(); });
+    $('tree-expand')?.addEventListener('click', () => { expandNewProjects = projectView; state.open = new Set(treeKeys()); saveOpen(); renderTree(); });
+    $('tree-collapse')?.addEventListener('click', () => { expandNewProjects = false; state.open = new Set(); saveOpen(); renderTree(); });
     $('reload')?.addEventListener('click', () => { loadHosts(); toast('已刷新'); });
     $('side-collapse')?.addEventListener('click', () => syncCollapsed(true));
     $('side-open')?.addEventListener('click', () => syncCollapsed(false));
@@ -341,7 +392,9 @@
     button?.classList.add('busy');
     try {
       const data = await api(`/api/hosts?refresh=1&host=${encodeURIComponent(hostId)}`);
-      state.hosts = data.hosts || [];
+      state.hosts = [...(data.hosts || []), ...(data.chat_hosts || [])];
+      clearTimeout(dshRetry);
+      if(data.dsh_pending)dshRetry=setTimeout(loadHosts,1500);
       window.TmuxSidebar.setHosts(state.hosts);
       renderTree();
       if (window.TmuxRecents) TmuxRecents.setHosts(state.hosts);
@@ -367,6 +420,7 @@
   // says what is already on screen.
   function markActive(paneIds) {
     const wanted = new Set(paneIds || []);
+    state.activePanes = wanted;
     for (const row of document.querySelectorAll('#tree [data-pane]')) {
       row.classList.toggle('in-grid', wanted.has(row.dataset.pane));
     }
@@ -381,6 +435,19 @@
       state.hooks = hooks;
       loadOpen();
       bind();
+      window.TmuxWorkspaceJump?.mount?.({
+        panes: () => state.hosts.flatMap(host => (host.panes || []).map(pane => ({
+          ...pane, host_id:pane.host_id || host.id, host_name:pane.host_name || host.name || host.id,
+        }))),
+        titleFor: pane => pane.custom_name || window.TmuxRecents?.customLabel?.(pane.id) || pane.title,
+        labelFor: pane => (pane.prefix || '') + '#' + pane.number,
+        recent: () => window.TmuxRecents?.recentIds?.() || [],
+        selected: () => null,
+        select: id => {
+          if (narrow()) syncCollapsed(true);
+          state.hooks.onPane?.(id);
+        },
+      });
       // 「最近」块：三个页面同一份实现（assets/recents.js），点一行交给页面自己处理
       if (window.TmuxRecents) {
         TmuxRecents.mount({

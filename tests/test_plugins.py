@@ -67,8 +67,9 @@ class PluginLoadingTests(unittest.TestCase):
         off = make_app(plugins="none")
         off.post("/login", data={"password": PASSWORD}, follow_redirects=False)
         self.assertEqual(off.get("/api/relay/log").status_code, 404)
-        self.assertEqual(sorted(off.get("/api/plugins").json()["plugins"][i]["enabled"]
-                                for i in range(len(off.get("/api/plugins").json()["plugins"]))), [False, False])
+        installed = off.get("/api/plugins").json()["plugins"]
+        self.assertIn("dsh", {row["name"] for row in installed})
+        self.assertFalse(any(row["enabled"] for row in installed))
 
     def test_a_plugin_can_be_turned_on_explicitly(self):
         client = make_app(plugins="example", plugins_dir=str(FIXTURES))

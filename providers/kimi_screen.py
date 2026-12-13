@@ -29,6 +29,13 @@ CACHE_CHOICES = [
 ]
 
 
+def _marked(prefix, label):
+    """The selected row, spelled out. Kimi draws your own messages and its queue with the same
+    ``❯`` marker, so the marker alone also matches the conversation above the menu. Only plain
+    characters go in: the pattern is evaluated inside a tmux format."""
+    return prefix + "".join(c if c.isalnum() or c == " " or ord(c) > 127 else "." for c in label[:60])
+
+
 def _visible_prefix(text, expected, minimum):
     # Kimi truncates physical dock lines to the available width.
     if text == expected:
@@ -37,15 +44,64 @@ def _visible_prefix(text, expected, minimum):
     return prefix != text and len(prefix) >= minimum and expected.startswith(prefix)
 
 
+def _status_bar(status):
+    """The dock sits directly above Kimi's status bar: the model and folder, then the context meter.
+    The permission mode leads the bar only when it is not the default one."""
+    if len(status) == 2:
+        return status[-1].startswith("context: ")
+    return len(status) == 1 and bool(re.search(r"(?:^(?:Always Ask|Ask When Needed|Never Ask)\b)|context: ", status[0]))
+
+
+SWITCH_TITLE = re.compile(r"Switch model\?(?:\s{2,}\S.*)?|Switch effort from \S.* to \S.*\?")
+SWITCH_NOTES = {"Start a new session": "新开会话，不沿用当前上下文。",
+                "Compact and continue": "压缩后继续，保留当前话题。",
+                "Continue as-is": "保留完整历史继续，用量可能增加。",
+                "Confirm switch": "确认切换。",
+                "Cancel": "不切换，保持当前设置。"}
+
+
+def _switch(rows, plain, top, end, status):
+    """Kimi asks how to carry the conversation over before it changes model or effort."""
+    body = plain[top+1:end]
+    if len(body) < 6 or body[2].strip() or body[-1].strip() or not _status_bar(status):
+        return None
+    title = body[0].strip()
+    indent = len(body[0]) - len(body[0].lstrip())
+    if (not SWITCH_TITLE.fullmatch(title) or not _visible_prefix(body[1].strip(), CACHE_HINT, 20)
+            or not SGR.search(rows[top+1])):
+        return None
+    option = re.compile(" " * (indent+1) + r"(❯ |  )(\S.*)")
+    first = len(body) - 1
+    while first > 3 and option.fullmatch(body[first-1]):
+        first -= 1
+    choices = [option.fullmatch(line) for line in body[first:-1]]
+    notes = [line.strip() for line in body[3:first]]
+    if not 2 <= len(choices) <= 6 or any(not line or len(line) > 300 for line in notes):
+        return None
+    labels, descriptions, selected = [], [], []
+    for n, match in enumerate(choices):
+        label, _, detail = match[2].partition("  ")
+        if match[1] == "❯ ":
+            if not SGR.search(rows[top+1+first+n]):
+                return None
+            selected.append(n)
+        labels.append(label)
+        descriptions.append(SWITCH_NOTES.get(label, detail.strip()))
+    if len(selected) != 1:
+        return None
+    row = top+1+first+selected[0]
+    change = title.partition("?")[2].strip()
+    summary = "\n".join(filter(None, [change, *notes, "Kimi 正在等你选择，选好后才会继续。"]))
+    heading = "Kimi 切换模型前需要确认" if title.startswith("Switch model?") else "Kimi 切换推理强度前需要确认"
+    return Layout(heading, labels, selected[0], None, [], [top, title, notes], row,
+                  _marked("^ +❯ ", labels[selected[0]]), [top+1, top+2, row], descriptions, summary, confirmable=True)
+
+
 def _cache_hint(rows, plain, top, end, status):
     body = [line.strip() for line in plain[top+1:end]]
     if len(body) != 9 or body[2] or body[-1]:
         return None
-    if not 1 <= len(status) <= 2:
-        return None
-    if len(status) == 2 and not status[-1].startswith("context: "):
-        return None
-    if not re.match(r"(?:Always Ask|Ask When Needed|Never Ask)\b|context: ", status[0]):
+    if not _status_bar(status):
         return None
     title = CACHE_TITLE.fullmatch(body[0])
     if not title and not (body[0].startswith(CACHE_TITLE_PREFIX) and body[0].endswith(("...", "…"))
@@ -75,9 +131,9 @@ def _cache_hint(rows, plain, top, end, status):
     row = top+5+index
     facts = f"已空闲 {title[1]}，上下文约 {title[2]} tokens。" if title else ""
     return Layout("Kimi 缓存已过期，如何继续？", labels, index, None, [], [top, body[0]], row,
-                  "^ +❯ ", [top+1, top+2, top+4, row], descriptions,
+                  _marked("^ +❯ ", labels[index]), [top+1, top+2, top+4, row], descriptions,
                   facts + "Kimi 正在等你选择。若刚发送了消息，请先处理此提示。",
-                  blocking_reason="kimi_cache_expiry")
+                  blocking_reason="kimi_cache_expiry", confirmable=True)
 
 
 def parse(rows, plain):
@@ -89,6 +145,8 @@ def parse(rows, plain):
     status = [s.strip() for s in plain[end + 1:] if s.strip()]
     if end > top+1 and plain[top+1].strip().startswith(CACHE_TITLE_PREFIX):
         return _cache_hint(rows, plain, top, end, status)
+    if end > top+1 and plain[top+1].strip().startswith(("Switch model?", "Switch effort from ")):
+        return _switch(rows, plain, top, end, status)
     if len(status) > 2 or (status and not re.fullmatch(r"context: .*", status[-1])):
         return None
     body = plain[top+1:end]
@@ -113,12 +171,37 @@ def parse(rows, plain):
     if title == "Trust this folder?" and labels != ["Trust and continue", "Exit"]:
         return None
     context = (body[:first-top-1], body[last-top:])
-    return Layout(title, labels, marked[0]-first, None, [], context, marked[0], "^   ❯ ",
+    return Layout(title, labels, marked[0]-first, None, [], context, marked[0], _marked("^   ❯ ", labels[marked[0]-first]),
                   [top+1, top+2, marked[0]], [""] * len(labels))
+
+
+QUEUE_FOOT = re.compile(r"\s*(?:\d+ queued \S )?↑ to edit \S (ctrl-s to steer immediately|will send after (?:current task|compaction))\s*")
+QUEUE_ROW = re.compile(r"\s{0,4}❯ (\S.*)")
+
+
+def native_queue(text):
+    """Kimi's own queue, as drawn above its input box: the waiting messages (one line each,
+    cut short by Kimi) and whether Ctrl+S would send them into the running turn now.
+    None when the screen shows no queue. The rule Kimi draws above the block is required,
+    so a transcript that merely quotes the hint is not taken for a queue."""
+    lines = SGR.sub("", text).splitlines()
+    for foot in range(len(lines) - 1, 0, -1):
+        hint = QUEUE_FOOT.fullmatch(lines[foot])
+        if not hint:
+            continue
+        items, row = [], foot - 1
+        while row >= 0 and (found := QUEUE_ROW.fullmatch(lines[row])):
+            items.append(found[1].rstrip())
+            row -= 1
+        if not items or row < 0 or not RULE.fullmatch(lines[row]):
+            return None
+        return {"items": items[::-1][:20], "steer": hint[1].startswith("ctrl-s")}
+    return None
 
 
 def possible(text):
     return (("Compact and continue" in text and "Continue as-is" in text and "Cache expired" in text)
+            or (("Switch model?" in text or "Switch effort from " in text) and "Enter select" in text)
             or ("Run this command?" in text and "↑/↓ select" in text and "choose · ↵ confirm" in text)
             or ("─" in text and "↑↓ select" in text and (" / ↵ choose" in text or " / ↵ toggle" in text)))
 

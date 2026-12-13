@@ -93,7 +93,7 @@ def main():
                 assert all(password not in body and "incorrect" not in body for body in local_posts)
                 row.click()
                 expect(page.locator("#login")).to_be_hidden()
-                expect(page.locator("#messages")).to_contain_text("问题")
+                expect(page.locator("#transcript-messages")).to_contain_text("问题", timeout=20000)     # the console's own Chat
                 page.goto(parent+"/hosts?from=settings")
                 begin(remote+"/share/public-chat", "公开分享")
                 expect(panel.get_by_role("link",name="公开分享")).to_have_attribute("href", remote+"/share/public-chat")

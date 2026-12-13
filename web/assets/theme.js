@@ -10,7 +10,8 @@
   const KEY = 'tmux-theme';
   // `page`/`accent` only feed the swatch in the settings panel
   const THEMES = [
-    { name: 'warm', label: '默认', hint: '随系统切换浅色与深色', page: '#f2f2f7', accent: '#005fc7' },
+    { name: 'orca', label: 'Orca', hint: '深色工作区 · 会话分页与文件分栏', page: '#202020', accent: '#9ebeff' },
+    { name: 'warm', label: '随系统', hint: '随系统切换浅色与深色', page: '#f2f2f7', accent: '#005fc7' },
     { name: 'chatgpt', label: 'ChatGPT', hint: '白底 + 绿色强调', page: '#ffffff', accent: '#10a37f' },
     { name: 'claude', label: 'Claude', hint: '米白 + 陶土橙', page: '#faf9f5', accent: '#d97757' },
     { name: 'github', label: 'GitHub', hint: '白底 + 蓝色强调', page: '#ffffff', accent: '#0969da' },
@@ -34,9 +35,9 @@
     if (fromServer) return fromServer;
     try {
       const saved = localStorage.getItem(KEY);
-      return saved && known.has(saved) ? saved : 'warm';
+      return saved && known.has(saved) ? saved : 'orca';
     } catch {
-      return 'warm';
+      return 'orca';
     }
   }
 
@@ -80,7 +81,8 @@
   const systemDark = window.matchMedia?.('(prefers-color-scheme: dark)');
   function paint(name) {
     const root = document.documentElement;
-    if (name === 'warm' && systemDark?.matches) root.setAttribute('data-theme', 'night');
+    root.toggleAttribute('data-orca', name === 'orca');
+    if (name === 'orca' || (name === 'warm' && systemDark?.matches)) root.setAttribute('data-theme', 'night');
     else if (name === 'warm') root.removeAttribute('data-theme');
     else root.setAttribute('data-theme', name);
   }

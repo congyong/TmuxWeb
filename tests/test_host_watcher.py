@@ -26,6 +26,7 @@ import tempfile
 import threading
 import time
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest import mock
 
@@ -521,6 +522,69 @@ class CacheTests(_TempHome):
 # ---------------------------------------------------------------------------
 
 class ControlModeParseTests(unittest.TestCase):
+    def test_replacement_remains_available_after_an_old_reader_exits(self):
+        old_reading, new_reading = threading.Event(), threading.Event()
+        old_eof, new_eof = threading.Event(), threading.Event()
+
+        def stream(reading, eof, lines=()):
+            reading.set()
+            if not eof.wait(10):
+                raise TimeoutError("test did not release its fake process")
+            yield from lines
+
+        old, replacement = mock.Mock(), mock.Mock()
+        old.stdout = stream(old_reading, old_eof, ["%output %4 stale output\n"])
+        replacement.stdout = stream(new_reading, new_eof)
+        old.poll.return_value = replacement.poll.return_value = None
+        client = agent_program._ControlModeClient("/synthetic/tmux")
+        probe = subprocess.CompletedProcess([], 0, stdout="test-session\n")
+        old_reader = None
+        try:
+            with mock.patch.object(subprocess, "run", return_value=probe), \
+                    mock.patch.object(subprocess, "Popen", side_effect=[old, replacement]):
+                self.assertTrue(client.ensure_started(session="test-session"))
+                self.assertTrue(old_reading.wait(5))
+                old_reader = client._reader
+                old.poll.return_value = 1
+                client._last_start_attempt = None
+                self.assertTrue(client.ensure_started(session="test-session"))
+                self.assertTrue(new_reading.wait(5))
+                old_eof.set()
+                old_reader.join(5)
+                self.assertFalse(old_reader.is_alive())
+                self.assertTrue(client.available)
+                self.assertNotIn("%4", client._last_output)
+        finally:
+            old_eof.set()
+            new_eof.set()
+            if old_reader:
+                old_reader.join(5)
+            client.stop()
+
+    def test_first_start_with_a_recent_clock_origin(self):
+        client = agent_program._ControlModeClient("/mock-tmux")
+        with mock.patch.object(time, "monotonic", return_value=0.5), \
+             mock.patch.object(subprocess, "Popen", side_effect=OSError("missing binary")) as spawn:
+            self.assertFalse(client.ensure_started(session="test"))
+            self.assertFalse(client.ensure_started(session="test"))
+            self.assertEqual(spawn.call_count, 1)
+
+    def test_unresponsive_child_is_killed_and_reaped(self):
+        child = subprocess.Popen([sys.executable, "-c",
+            "import signal,time; signal.signal(signal.SIGTERM,signal.SIG_IGN); print('ready',flush=True); time.sleep(30)"],
+            stdout=subprocess.PIPE, text=True)
+        try:
+            self.assertEqual(child.stdout.readline().strip(), "ready")
+            client = agent_program._ControlModeClient()
+            client._proc = child
+            self.assertTrue(client.stop())
+            self.assertEqual(child.returncode, -signal.SIGKILL)
+            self.assertTrue(child.stdout.closed)
+        finally:
+            child.kill()
+            child.wait()
+            child.stdout.close()
+
     def test_output_lines_update_last_output_per_pane(self):
         client = agent_program._ControlModeClient("/usr/bin/tmux")
         client.handle_line("%output %0 hello", now=1000.0)
@@ -831,10 +895,23 @@ class LiveMultiSessionTests(_TempHome):
                 for pid in mapping]
 
     def _control_pids(self):
-        """Pids of tmux -C processes on the scratch socket."""
-        out = subprocess.run(["pgrep", "-f", f"tmux -S {self.sock} -C"],
-                             capture_output=True, text=True)
-        return [line for line in out.stdout.splitlines() if line.strip()]
+        """Pids of tmux -C processes on the scratch socket.
+
+        A client is a launcher for a few milliseconds before it becomes tmux, and
+        a stopped one takes as long to leave the table, so read until two looks agree.
+        """
+        def look():
+            out = subprocess.run(["pgrep", "-f", f"tmux -S {self.sock} -C"],
+                                 capture_output=True, text=True)
+            return [line for line in out.stdout.splitlines() if line.strip()]
+        seen, deadline = look(), time.monotonic() + 2
+        while time.monotonic() < deadline:
+            time.sleep(0.08)
+            again = look()
+            if again == seen:
+                break
+            seen = again
+        return seen
 
     def _control_clients(self):
         """Attached control-mode clients, per list-clients."""
@@ -849,6 +926,98 @@ class LiveMultiSessionTests(_TempHome):
                               "-F", "#{session_name}"],
                              capture_output=True, text=True, check=True)
         return sorted(out.stdout.split())
+
+    def test_concurrent_attach_and_stop_reap_real_clients(self):
+        self._new_session("race")
+        watcher = self.watcher(max_control_clients=1)
+        self.addCleanup(watcher.stop)
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            for _ in range(5):
+                gate = threading.Barrier(8)
+
+                def attach():
+                    gate.wait(timeout=5)
+                    return watcher._ensure_control_client("race")
+
+                clients = [pool.submit(attach) for i in range(8)]
+                self.assertEqual(len({f.result(10) for f in clients}), 1)
+                self.assertEqual(len(self._control_pids()), 1)
+                watcher._sync_control_clients(())
+                self.assertEqual(self._control_pids(), [])
+
+            entered, release = threading.Event(), threading.Event()
+            spawn = subprocess.Popen
+
+            def delayed(*args, **kwargs):
+                entered.set()
+                if not release.wait(5):
+                    raise AssertionError("test did not release spawn")
+                return spawn(*args, **kwargs)
+
+            with mock.patch.object(subprocess, "Popen", side_effect=delayed):
+                starting = pool.submit(watcher._ensure_control_client, "race")
+                self.assertTrue(entered.wait(5))
+                stopping = pool.submit(watcher.stop)
+                self.assertTrue(watcher._stop.wait(5))
+                release.set()
+                starting.result(10)
+                stopping.result(10)
+        self.assertIsNone(watcher._ensure_control_client("race"))
+        self.assertEqual(self._control_pids(), [])
+        self.assertEqual(self._sessions(), ["race"])
+
+    def test_control_client_resolves_bare_tmux_override_on_path(self):
+        self._new_session("by-name")
+        client = agent_program._ControlModeClient("tmux")
+        self.addCleanup(client.stop)
+        self.assertTrue(client.ensure_started(session="by-name"))
+        deadline = time.monotonic() + 5
+        while not self._control_clients() and time.monotonic() < deadline:
+            time.sleep(0.03)
+        self.assertEqual(self._control_clients(), ["by-name 1"])
+
+    def test_replacement_waits_for_a_stuck_client_and_closes_pipes(self):
+        self._new_session("stuck")
+        watcher = self.watcher(max_control_clients=1)
+        self.addCleanup(watcher.stop)
+        client = watcher._ensure_control_client("stuck")
+        old, master = client._proc, client._master
+        os.kill(old.pid, signal.SIGSTOP)
+        # The reader is unavailable while its process is still alive.
+        client._started_ok = False
+        client._last_start_attempt = None
+        replacement = watcher._ensure_control_client("stuck")
+        self.assertIsNotNone(replacement)
+        self.assertIsNotNone(old.returncode)
+        self.assertTrue(master.closed and old.stdout.closed)
+        self.assertEqual(self._control_pids(), [str(replacement._proc.pid)])
+        watcher.stop()
+        self.assertEqual(self._control_pids(), [])
+        self.assertEqual(self._sessions(), ["stuck"])
+
+    def test_abrupt_parent_exit_during_and_after_attachment(self):
+        self._new_session("abrupt")
+        code = ("import sys,time;sys.path.insert(0,sys.argv[1]);import agent;"
+                "w=agent.HostWatcher(agent.TmuxResolver(override=sys.argv[2]));"
+                "print(w._ensure_control_client('abrupt')._proc.pid, flush=True);time.sleep(30)")
+        for wait_until_attached in (False, True):
+            with subprocess.Popen([sys.executable, "-I", "-c", code, str(Path(agent_program.__file__).parent),
+                                   shutil.which("tmux")], stdout=subprocess.PIPE, text=True) as parent:
+                try:
+                    pid = int(parent.stdout.readline())
+                    if wait_until_attached:
+                        deadline = time.monotonic() + 5
+                        while not self._control_clients() and time.monotonic() < deadline:
+                            time.sleep(0.03)
+                        self.assertTrue(self._control_clients())
+                finally:
+                    parent.kill()
+            deadline = time.monotonic() + 5
+            while self._control_pids() and time.monotonic() < deadline:
+                time.sleep(0.03)
+            self.assertNotIn(str(pid), self._control_pids())
+            self.assertEqual(self._control_clients(), [])
+            self.assertEqual(self._sessions(), ["abrupt"])
 
     def test_five_sessions_spawn_at_most_four_clients(self):
         for name in ("cap-a", "cap-b", "cap-c", "cap-d", "cap-e"):
@@ -925,7 +1094,7 @@ class LiveMultiSessionTests(_TempHome):
             # Past the throttle, the same client object restarts (a
             # fresh attach is not quiet yet, so the op still reads
             # False — the point is the client is alive again).
-            client._last_start_attempt = 0.0
+            client._last_start_attempt = None
             watcher._control_quiet({"pane_id": pane_id}, time.time())
             self.assertTrue(client.available)
             self.assertNotEqual(client._proc.pid, old_pid)

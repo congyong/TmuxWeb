@@ -33,7 +33,7 @@ from tmuxweb import git_tools
 import chat_ipc
 import claude_chat
 import kimi_acp
-from tmuxweb import bot_home
+from tmuxweb import bot_home, bot_workspace, share_console
 from tmuxweb import agent_calls
 from tmuxweb import chat_handoff
 from tmuxweb import event_log
@@ -70,7 +70,8 @@ from tmuxweb import agent_status
 from tmuxweb import agent_catalog
 from tmuxweb import agent_models
 import agent_skills
-from tmuxweb import pane_restart, harness_maintenance
+from tmuxweb import pane_restart, harness_maintenance, hibernation, sleep_owner
+from tmuxweb import compression
 import agent_prompts
 import terminal_selection
 from tmuxweb import needs_you_inbox
@@ -219,6 +220,7 @@ WEB_DIR = BASE_DIR / "web"
 # first paint. The order below is the order the tags used to load in.
 CONSOLE_BUNDLE_SOURCES = (
     ("assets", "pane-cache.js"),
+    ("assets", "workspace-tabs.js"),
     ("assets", "uploads.js"),
     ("assets", "composer-files.js"),
     ("assets", "path-links.js"),
@@ -240,8 +242,6 @@ CONSOLE_BUNDLE_SOURCES = (
     ("assets", "transfer.js"),
     ("assets", "downloads.js"),
     ("assets", "pane-preview.js"),
-    ("vendor/xterm", "xterm.js"),
-    ("vendor/xterm", "addon-fit.js"),
     ("assets", "plugins-ui.js"),
     ("assets", "recents.js"),
     ("assets", "settings.js"),
@@ -251,6 +251,8 @@ CONSOLE_BUNDLE_SOURCES = (
 SIDEBAR_ASSETS = {kind: (WEB_DIR / "assets" / f"sidebar-toolbar.{kind}").read_bytes()
                   for kind in ("js", "css")}
 SIDEBAR_ASSETS["js"] += b";\n" + (WEB_DIR / "assets" / "sidebar-bots.js").read_bytes()
+SIDEBAR_ASSETS["js"] += b";\n" + (WEB_DIR / "assets" / "workspace-jump.js").read_bytes()
+WORKSPACE_JUMP_HTML = (WEB_DIR / "workspace-jump.html").read_text(encoding="utf-8")
 SIDEBAR_HASHES = {kind: hashlib.sha1(content).hexdigest()[:12] for kind, content in SIDEBAR_ASSETS.items()}
 
 
@@ -262,21 +264,31 @@ def sidebar_page(filename, route):
     footer, views = footer.split("<!--VIEWS-->")
     console = route == "/"
     files = '<button class="icon-btn" id="files-toggle" title="文件（当前 pane 目录）" aria-label="文件"><svg class="ico"><use href="#i-folder"/></svg></button>'
+    jump = ('<button type="button" id="workspace-open-jump" class="icon-btn" aria-label="快速切换会话" '
+            'aria-haspopup="dialog" title="快速切换会话 (Ctrl+K / Cmd+K)"><svg class="ico" aria-hidden="true" viewBox="0 0 24 24">'
+            '<path d="M4 7h14m-4-4 4 4-4 4M20 17H6m4-4-4 4 4 4"/></svg></button>')
     bell = '<svg class="ico"><use href="#i-bell"/></svg>'
     inbox = ('<button class="icon-btn inbox-btn" id="inbox-button" aria-label="等你回答收件箱" title="等你回答">'
              + bell + '<span class="inbox-badge" id="inbox-badge" hidden></span></button>' if console else
              '<a class="icon-btn" href="/?inbox=1" title="等你回答" aria-label="等你回答收件箱">'+bell+'</a>')
     nav = (nav.replace(f'href="{route}" title=', f'href="{route}" aria-current="page" title=', 1)
            .replace('title="多窗口"', 'title="多窗口（几个会话并排）"' if console else 'title="多窗口"')
-           .replace("<!--FILES-->", files if console else "").replace("<!--INBOX-->", inbox)
+           .replace("<!--FILES-->", files if console else jump).replace("<!--INBOX-->", inbox)
            .replace("__ACTIONS__", "brand-actions" if console else "side-actions")
            .replace("__REFRESH__", "refresh" if console else "reload")
            .replace("__COLLAPSE__", "sidebar-close" if console else "side-collapse")
            .replace("__COLLAPSE_ICON__", "i-chevron-left" if console else "i-collapse"))
+    html = html.replace("<!--WORKSPACE_JUMP-->", WORKSPACE_JUMP_HTML)
     return html.replace("<!--SIDEBAR_NAV-->", nav).replace("<!--SIDEBAR_FOOT-->", footer.strip()).replace("<!--SIDEBAR_VIEWS-->", views.strip())
 
 
-def build_console_bundle() -> tuple[bytes, str]:
+# The terminal library is more than half of the console's script bytes and Chat never
+# touches it, so it is its own file: fetched after the first chat is on screen, or the
+# moment the terminal view is opened.
+TERMINAL_BUNDLE_SOURCES = (("vendor/xterm", "xterm.js"), ("vendor/xterm", "addon-fit.js"))
+
+
+def build_console_bundle(sources=None) -> tuple[bytes, str]:
     """Concatenate the console scripts once; return (bytes, 12-char sha1).
 
     Bytes are read raw and split on "\\n" only: str.splitlines() would also
@@ -284,7 +296,7 @@ def build_console_bundle() -> tuple[bytes, str]:
     literals (\\x1c/\\x1d/\\x1e/\\x85), corrupting them into newlines.
     """
     parts = []
-    for directory, name in CONSOLE_BUNDLE_SOURCES:
+    for directory, name in sources or CONSOLE_BUNDLE_SOURCES:
         text = (WEB_DIR / directory / name).read_bytes().decode("utf-8")
         lines = [line for line in text.split("\n")
                  if not line.startswith("//# sourceMappingURL=")]
@@ -294,6 +306,7 @@ def build_console_bundle() -> tuple[bytes, str]:
 
 
 CONSOLE_BUNDLE_BYTES, CONSOLE_BUNDLE_HASH = build_console_bundle()
+TERMINAL_BUNDLE_BYTES, TERMINAL_BUNDLE_HASH = build_console_bundle(TERMINAL_BUNDLE_SOURCES)
 
 
 # The console app itself: it used to be a 156KB inline <script type="module">
@@ -304,6 +317,10 @@ CONSOLE_BUNDLE_BYTES, CONSOLE_BUNDLE_HASH = build_console_bundle()
 # order (deferred bundle first, then the app module).
 CONSOLE_APP_BYTES = (WEB_DIR / "assets" / "console-app.js").read_bytes()
 CONSOLE_APP_HASH = hashlib.sha1(CONSOLE_APP_BYTES).hexdigest()[:12]
+
+
+SHARE_MODE_ASSETS = {kind: (WEB_DIR / "assets" / f"share-mode.{kind}").read_bytes() for kind in ("js", "css")}
+SHARE_MODE_HASHES = {kind: hashlib.sha1(content).hexdigest()[:12] for kind, content in SHARE_MODE_ASSETS.items()}
 
 
 def _resolve_server_version() -> str:
@@ -577,6 +594,14 @@ def _merge_agent_waiting(agent_waiting: dict, host_id: str, pane_id: str):
 
 
 class TmuxBackend:
+    @staticmethod
+    def sleep_supervisor(command):
+        if hibernation.supports_launch(command):
+            harness = Path(command[0]).name
+            return [sys.executable, "-I", str(Path(sleep_owner.__file__).resolve()), harness,
+                    json.dumps(providers.get(harness).resume_template)]
+        return []
+
     def needs_input_many(self, panes, timeout=10):
         from plugins.agent.agent import native_waits
         return {pid: {"notices": notices} for pid, notices in native_waits(panes).items()}
@@ -597,7 +622,7 @@ class TmuxBackend:
 
     def create_session(self, name: str, path: str = "", command: list[str] | None = None,
                        create_dir: bool = True, keep_open: bool = True, *, in_session: str = "", bot: dict | None = None,
-                       chat_title: str = "") -> dict:
+                       chat_title: str = "", trust_agent: str = "") -> dict:
         try:
             name = normalize_session_name(name)
         except ValueError as exc:
@@ -618,7 +643,7 @@ class TmuxBackend:
                 except OSError as exc:
                     raise TmuxError("cannot create directory %s: %s" % (directory, exc)) from exc
                 made_directory = True
-            directory = str(resolved)
+            directory = str(resolved.resolve() if trust_agent or bot else resolved)
         args = (["new-window", "-d", "-P", "-F", "#{pane_id}", "-t", f"={in_session}:", "-n", name]
                 if in_session else ["new-session", "-d", "-s", name])
         if bot:
@@ -629,7 +654,9 @@ class TmuxBackend:
         if directory:
             args += ["-c", directory]
         if command:
-            args += [agent_catalog.with_keep_open(command) if keep_open else agent_catalog.render(command)]
+            supervisor = self.sleep_supervisor(command)
+            args += [agent_catalog.session_shell(command, keep_open, bot["agent"] if bot else trust_agent, directory,
+                                                 supervisor=supervisor)]
         try:
             output = self._run(*args)
             if bot:
@@ -732,13 +759,13 @@ class TmuxBackend:
             "#{session_name}", "#{window_index}", "#{window_name}", "#{pane_index}",
             "#{pane_current_command}", HARNESS_TITLE_FORMAT, "#{pane_current_path}",
             "#{pane_active}", "#{pane_width}", "#{pane_height}", "#{window_activity}",
-            "#{pane_pid}", "#{@tmuxweb_status}", "#{@tmuxweb_name}", "#{@tmuxweb_bot_chat}",
+            "#{pane_pid}", "#{@tmuxweb_status}", "#{@tmuxweb_name}", "#{@tmuxweb_bot_chat}", "#{@tmuxweb_sleep}",
         ])
         raw = self._run("list-panes", "-a", "-F", format_string)
         panes = []
         for line in raw.splitlines():
             fields = line.split(FIELD_SEPARATOR)
-            if len(fields) not in (12, 13, 14, 15, 16, 17):
+            if len(fields) not in (12, 13, 14, 15, 16, 17, 18):
                 continue
             pane_id, target, session, window, window_name, index, command, title, path, active, width, height = fields[:12]
             activity = fields[12] if len(fields) > 12 else ""
@@ -761,12 +788,18 @@ class TmuxBackend:
             }
             if len(fields) >= 15 and script_report(fields[14], pane_pid):
                 pane["script_signal"] = fields[14]
-            if len(fields) == 17 and fields[16]:
+            if len(fields) >= 17 and fields[16]:
                 pane["bot_chat"] = fields[16]
             if len(fields) >= 16 and fields[15].strip():
                 # 用户给这段对话起的名字：pane_title 会被程序不停覆盖，窗口名和
                 # 侧栏共用，所以单独放一个 pane option
                 pane["custom_name"] = fields[15].strip()
+            if len(fields) == 18:
+                owner, sep, sid = fields[17].partition("/")
+                if sep and owner in providers.names() and (not sid or sleep_owner.SESSION.fullmatch(sid)):
+                    pane["sleep_owner"] = owner
+                    if sid:
+                        pane["sleep_session"] = sid
             if pane_pid:
                 # lets transcript() skip its own display-message lookup;
                 # older output without the field keeps the old dict shape
@@ -774,7 +807,8 @@ class TmuxBackend:
             panes.append(pane)
         table = local_process_table()
         for pane in panes:
-            pane["provider"] = transcript_reader.provider_for_pane(pane, table)
+            pane["provider"] = (pane["sleep_owner"] if pane.get("sleep_session") else
+                                transcript_reader.provider_for_pane(pane, table))
         return panes
 
     def validate_pane(self, pane_id: str) -> dict:
@@ -863,7 +897,8 @@ class TmuxBackend:
         if bound and argv[0] != bound[0]["agent"]:
             raise pane_restart.RestartResumeError("当前 harness 与 Bot 不匹配")
         options = {"environment": bot_home.environment(bound[0]), "cwd": str(bound[1])} if bound else {}
-        command = pane_restart.guarded_respawn(pane_id, pane["pane_pid"], argv, agent_catalog.probe_local(), **options)
+        command = pane_restart.guarded_respawn(pane_id, pane["pane_pid"], argv, agent_catalog.probe_local(),
+                                               supervisor=self.sleep_supervisor(argv), **options)
         if self._run(*command).strip():
             raise pane_restart.RestartResumeError("窗格进程已变化，请刷新")
         invalidate_process_table()
@@ -878,6 +913,15 @@ class TmuxBackend:
         bound = bot_home.binding(pane)
         home = bot_home.directory(bound[0]["id"]) if bound else Path.home()
         cwd = str(bound[1]) if bound else pane.get("path", "")
+        if pane.get("sleep_session"):
+            sid = pane["sleep_session"]
+            try:
+                data = transcript_reader.read_transcript(pane["sleep_owner"], cwd, "", limit, home=home, hint=sid)
+            except transcript_reader.TranscriptError as exc:
+                raise TmuxError(str(exc)) from exc
+            if data.get("session_id") != sid:
+                raise TmuxError("找不到休眠前的原会话记录")
+            return dict(data, pane=pane_id, hibernated=True)
         managed_claude = chat_ipc.available(pane.get("pane_pid"), "claude")
         if managed_claude:
             binding = chat_ipc.query(pane.get("pane_pid"), pane_id, {"binding": True}, provider="claude")
@@ -917,6 +961,12 @@ class TmuxBackend:
             hint = hermes_binding[0]
         else:
             hint = transcript_reader.resume_session_hint(pid) if pid and provider != "kimi" else None
+            if pid and provider == "claude":
+                # Claude Code records which conversation each running process has open. Unlike the
+                # start arguments it names a session begun without "--resume" and follows "/clear".
+                live = hibernation.claude_registry(home, hibernation.agent_process(pid, "claude", local_process_table()))
+                if live:
+                    hint = live["session"]
         try:
             data = transcript_reader.read_transcript(
                 provider, cwd, "" if bound else pane.get("title", ""), limit,
@@ -1079,15 +1129,65 @@ class TmuxBackend:
         except (file_browser.FileBrowserError, OSError, ValueError) as exc:
             raise TmuxError(str(exc)) from exc
 
+    def guard_sleep_input(self, pane):
+        if not pane.get("sleep_owner"):
+            return
+        try:
+            reply = sleep_owner.exchange(pane, "input")
+        except (OSError, ValueError) as exc:
+            raise TmuxError("无法核对会话状态，请刷新后重试") from exc
+        if reply.get("phase") != "awake":
+            sid = reply.get("session")
+            if sid and sleep_owner.SESSION.fullmatch(sid):
+                self.wake_sleeping(dict(pane, sleep_session=sid))
+            raise TmuxError("正在恢复原会话，请稍后重试发送")
+
+    def wake_sleeping(self, pane):
+        if pane.get("sleep_session"):
+            try:
+                reply = sleep_owner.exchange(pane, "wake", session=pane["sleep_session"])
+            except (ValueError, OSError) as exc:
+                raise TmuxError("原会话暂时无法唤醒") from exc
+            if reply.get("session") != pane["sleep_session"]:
+                raise TmuxError("休眠会话身份已变化")
+            if reply.get("phase") == "restoring":
+                provider, sid = pane["sleep_owner"], pane["sleep_session"]
+                info = self.restart_info(pane["id"], pane=pane)
+                if provider == "kimi":
+                    live, _ = pane_restart.kimi_welcome(self._run("capture-pane", "-pJ", "-t", pane["id"], timeout=3), pane.get("path"))
+                else:
+                    live = info.get("session_id")
+                composer = True
+                if provider in ("claude", "codex"):
+                    # A start-up prompt (an update offer, a trust question) takes keys before
+                    # the conversation does. Input is released once the empty composer shows.
+                    composer = hibernation.visible_draft(
+                        provider, self._run("capture-pane", "-pJ", "-t", pane["id"], timeout=3),
+                        self._run("capture-pane", "-pJ", "-e", "-t", pane["id"], timeout=3)) is False
+                if (live == sid and composer and info.get("provider") == provider and info.get("argv")
+                        and str(info.get("pane_pid")) == str(pane["pane_pid"])):
+                    # Use the live discovery path too, independently of the saved ID.
+                    current = dict(pane)
+                    current.pop("sleep_session")
+                    try:
+                        if self.transcript(pane["id"], 1, pane=current).get("session_id") == sid:
+                            sleep_owner.exchange(pane, "ready", session=sid, child=reply["child"])
+                    except (OSError, ValueError, TmuxError):
+                        pass
+            return True
+        return False
+
     def send_key(self, pane_id: str, key: str, pane: dict | None = None) -> None:
         if pane is None:
-            self.validate_pane(pane_id)
+            pane = self.validate_pane(pane_id)
+        self.guard_sleep_input(pane)
         self._run("send-keys", "-t", pane_id, key)
 
     def send_keys(self, pane_id: str, keys: list[str], pane: dict | None = None) -> None:
         """一次把一串键发进去（菜单导航要走好几步，逐条发会慢得离谱）。"""
         if pane is None:
-            self.validate_pane(pane_id)
+            pane = self.validate_pane(pane_id)
+        self.guard_sleep_input(pane)
         if not keys:
             return
         self._run("send-keys", "-t", pane_id, *keys)
@@ -1219,6 +1319,7 @@ class TmuxBackend:
         """
         if pane is None:
             pane = self.validate_pane(pane_id)
+        self.guard_sleep_input(pane)
         if submit and chat_ipc.available(pane.get("pane_pid"), "claude"):
             result = chat_ipc.query(pane["pane_pid"], pane_id, {"prompt": text}, provider="claude")
             if result.get("status") == "submitted":
@@ -1485,7 +1586,7 @@ class InputRequest(BaseModel):
     submit: bool = True
 
 
-ALLOWED_KEYS = {"BSpace", "DC", "Home", "End", "PPage", "NPage", "Escape", "Enter", "Tab", "BTab", "S-Left", "Space", "C-c", "C-d", "C-q", "C-u", "Up", "Down", "Left", "Right"}
+ALLOWED_KEYS = {"BSpace", "DC", "Home", "End", "PPage", "NPage", "Escape", "Enter", "Tab", "BTab", "S-Left", "Space", "C-c", "C-d", "C-q", "C-s", "C-u", "Up", "Down", "Left", "Right"}
 # Single-character keys: a menu answer is one character plus Enter ("y"/"n",
 # a digit for a numbered list), and /prompt/choose already allows precisely
 # this alphabet (keys_are_safe). Without them the needs-you card could only
@@ -1700,6 +1801,11 @@ class HostRelayGrantRequest(BaseModel):
     ttl: int = Field(default=86400, ge=60, le=30 * 86400)
 
 
+class BotToolImport(BaseModel):
+    inherit_skills: bool
+    inherit_mcp: bool
+
+
 class BotDocumentUpdate(BaseModel):
     content: str = Field(max_length=65536)
     revision: str = Field(pattern=r"^[a-f0-9]{64}$")
@@ -1804,6 +1910,8 @@ class PaneNameRequest(BaseModel):
 class SessionCreateRequest(BaseModel):
     bot_id: str = Field(default="", max_length=24)
     bot_name: str = Field(default="", max_length=64)
+    inherit_skills: bool = True
+    inherit_mcp: bool = True
     chat_id: str = Field(default="", max_length=24)
     host: str = Field(default="localhost", max_length=64)
     name: str = Field(min_length=1, max_length=64)
@@ -1811,6 +1919,8 @@ class SessionCreateRequest(BaseModel):
     # Optional: start the session already running a coding agent.
     agent: str = Field(default="", max_length=32)
     agent_args: str = Field(default="", max_length=512)
+    full_access: bool = Field(default=False, strict=True)
+    trust_workspace: bool = Field(default=False, strict=True)
     kimi_chat: bool = False
     structured_chat: bool = False
     create_dir: bool = True
@@ -1928,6 +2038,7 @@ class HomeCardRequest(BaseModel):
 
 
 class RelayAskRequest(BaseModel):
+    require_caller: bool = False
     target: str = Field(min_length=1, max_length=64)
     question: str = Field(min_length=1, max_length=100_000)
     timeout: int = Field(default=180, ge=5, le=600)
@@ -1942,6 +2053,8 @@ class ModelSwitchRequest(BaseModel):
     model: str = Field(default="", max_length=80)
     # which provider the model belongs to (Hermes keeps several in one config)
     provider: str = Field(default="", max_length=60)
+    # Codex reasoning level, typed with the model as --reasoning=<level>
+    effort: str = Field(default="", max_length=12, pattern=r"^[a-z]{0,12}$")
 
 
 class FileReviewRequest(BaseModel):
@@ -1958,6 +2071,7 @@ class TaskUpdate(BaseModel):
 
 
 class RelayMessageRequest(BaseModel):
+    require_caller: bool = False
     agent_only: bool = False
     return_result: bool = False
     delegate: bool = False
@@ -2243,9 +2357,15 @@ def ensure_share_schema(connection) -> None:
         connection.execute(SHARE_SCHEMA)
         connection.execute(shared_chats.SCHEMA)
         connection.execute(shared_chats.CHECK_SCHEMA)
+        connection.execute("CREATE TABLE IF NOT EXISTS bot_share_starts (share TEXT NOT NULL, chat TEXT NOT NULL,"
+                           " at REAL NOT NULL, PRIMARY KEY(share, chat))")
+        connection.execute("CREATE INDEX IF NOT EXISTS bot_share_starts_at ON bot_share_starts(at)")
         columns = {row[1] for row in connection.execute("PRAGMA table_info(shares)")}
         if "allow_input" not in columns:  # databases from before read-only shares
             connection.execute("ALTER TABLE shares ADD COLUMN allow_input INTEGER NOT NULL DEFAULT 1")
+        for column in ("bot_host", "bot_id", "bot_instance"):
+            if column not in columns:
+                connection.execute(f"ALTER TABLE shares ADD COLUMN {column} TEXT NOT NULL DEFAULT ''")
         for flag in ("allow_model_switch", "allow_terminal"):
             if flag not in columns:
                 connection.execute(f"ALTER TABLE shares ADD COLUMN {flag} INTEGER NOT NULL DEFAULT 0")
@@ -2422,6 +2542,7 @@ def create_app(
                        "anyone who can reach this port can drive agent panes")
 
     app = FastAPI(title="Tmux Web Console", docs_url=None, redoc_url=None, openapi_url=None)
+    app.add_middleware(compression.TextCompression)
 
     @app.middleware("http")
     async def transfer_cors(request: Request, call_next):
@@ -2503,6 +2624,9 @@ def create_app(
         return request.url.scheme == "https"
 
     def authenticated(request: Request) -> bool:
+        if request.scope.get("tmuxweb.share"):
+            # Set only by share_console_call, after it matched the call to the share's grant.
+            return True
         token = request.cookies.get(COOKIE_NAME, "")
         if token and hmac.compare_digest(token, expected_token()):
             return True
@@ -2608,6 +2732,59 @@ def create_app(
         except TmuxError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
 
+    def chat_read_target(pane_ref):
+        transport, actual = pane_transport(pane_ref)
+        if hasattr(transport, "chat_pane"):
+            if hasattr(transport, "chat_reader"):
+                transport = transport.chat_reader()
+            try:
+                pane = transport.chat_pane(actual)
+            except KeyError as exc:
+                raise HTTPException(404, "remote pane not found") from exc
+            except (RuntimeError, OSError) as exc:
+                raise HTTPException(503, str(exc)) from exc
+        else:
+            pane = pane_or_404(pane_ref)
+        return transport, actual, pane
+
+    chat_lookups = {}
+    # The running service keeps the record of who read which Chat across restarts.
+    # Without it every restart would postpone all sleep decisions by a full idle window.
+    chat_attention = hibernation.Attention(path=None if backend is not None or home_db else Path(
+        os.environ.get("TMUX_WEB_HOME_DB") or BASE_DIR / "home.db").with_name("sleep-attention.json"))
+
+    sleep_wakes = {}
+
+    def wake_for_chat(pane, transport):
+        pid = (pane["id"], pane.get("pane_pid"))
+        if not pane.get("sleep_session") or not pid or pid in sleep_wakes:
+            return
+        async def wake():
+            try:
+                await asyncio.to_thread(transport.wake_sleeping, pane)
+            except (ValueError, OSError, TmuxError):
+                LOGGER.warning("unable to wake pane %s", pane["id"], exc_info=True)
+            finally:
+                sleep_wakes.pop(pid, None)
+        sleep_wakes[pid] = asyncio.create_task(wake())
+
+    async def lookup_chat_target(pane_id):
+        # The transcript and preview open together. Share only in-flight lookups,
+        # so the next poll still checks the current pane generation.
+        task = chat_lookups.get(pane_id)
+        if task is None:
+            async def lookup():
+                try:
+                    return await asyncio.to_thread(chat_read_target, pane_id)
+                finally:
+                    chat_lookups.pop(pane_id, None)
+
+            task = chat_lookups[pane_id] = asyncio.create_task(lookup())
+            task.add_done_callback(lambda done: None if done.cancelled() else done.exception())
+        result = await asyncio.shield(task)
+        chat_attention.visit(result[2]["id"])
+        return result
+
     def pane_provider(pane: dict) -> str:
         """Same resolution the pane listing uses (process tree first, then command)."""
         if pane.get("host_id") in (None, "localhost") and chat_ipc.available(pane.get("pane_pid"), "claude"):
@@ -2679,15 +2856,43 @@ def create_app(
                 return pane
         raise HTTPException(404, "pane is no longer in the child directory")
 
+    def chat_ref(value) -> bool:
+        """True for a native harness chat (``dsh:<session>``) while its plugin is on."""
+        return (isinstance(value, str) and re.fullmatch(r"dsh:[A-Za-z0-9][A-Za-z0-9_-]{0,127}", value) is not None
+                and manager.is_enabled("dsh") and "dsh" in manager.loaded)
+
+    def chat_loop():
+        """Targets are resolved on worker threads; the chat plugin answers on this loop."""
+        plugin = manager.loaded.get("dsh")
+        if plugin is not None:
+            plugin.loop = asyncio.get_running_loop()
+
     def relay_ref(value):
         # Called on a worker. Headless clients do not keep a sidebar snapshot warm.
         if FED_REF_RE.fullmatch(value.strip().lower()):
             return numbered_relay_pane(*relay_address(value))["id"]
         return resolve_pane_ref(value)
 
+    def mcp_caller_ref(value):
+        try:
+            ref = mcp_relay.checked_caller(value)
+            if FED_REF_RE.fullmatch(ref.lower()):
+                # The child's live directory resolves and validates the numbered handle in one read.
+                return relay_ref(ref)
+            pane = relay_ref(ref)
+            relay_target(pane)
+            return pane
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+        except HTTPException as exc:
+            raise HTTPException(exc.status_code, f"caller {ref} 无法确认。{mcp_relay.CALLER_HINT}") from exc
+
     def relay_target(target: str):
         """Resolve a relay target to (transport, pane_id, pane, host_name)."""
         target = relay_ref(target)
+        if chat_ref(target):
+            # A harness chat has no terminal; its plugin delivers the message through the harness.
+            return manager.loaded["dsh"].relay_target(target)
         try:
             host_id, pane_id = split_pane_ref(target)
         except ValueError as exc:
@@ -3200,10 +3405,10 @@ def create_app(
     relay_log: deque[dict] = deque(maxlen=100)
     relay_locks: dict[str, asyncio.Lock] = {}
 
-    def get_share(slug: str):
+    def get_share(slug: str, *, include_bot=False):
         with share_lock:
             row = share_connection.execute("SELECT * FROM shares WHERE slug = ?", (slug,)).fetchone()
-        if row is None:
+        if row is None or (row["bot_id"] and not include_bot):
             raise HTTPException(status_code=404, detail="share not found")
         if row["revoked_at"] is not None or row["expires_at"] <= time.time():
             raise HTTPException(status_code=410, detail="share expired or revoked")
@@ -3262,6 +3467,8 @@ def create_app(
         """One bare terminal (xterm + PTY), used as a /grid cell and on its own."""
         if not authenticated(request):
             return login_redirect(request)
+        if request.query_params.get("pane", "").startswith("dsh:"):
+            return RedirectResponse("/?pane=" + urllib.parse.quote(request.query_params["pane"], safe="") + "&mode=chat")
         return FileResponse(WEB_DIR / "term.html", media_type="text/html",
                             headers={"Cache-Control": "no-store"})
 
@@ -3383,6 +3590,29 @@ def create_app(
         await asyncio.to_thread(home.assign_project, pane["id"], name.strip())
         return {"pane": pane["id"], "project": name.strip()}
 
+    @app.get("/api/workspace/tabs")
+    async def read_workspace_tabs(request: Request):
+        require_auth(request)
+        return await asyncio.to_thread(home.workspace_tabs)
+
+    @app.patch("/api/workspace/tabs")
+    async def change_workspace_tabs(request: Request, payload: dict):
+        require_auth(request)
+        seed, changes = payload.get("seed", []), payload.get("changes", [])
+        def pane_id(value):
+            return isinstance(value, str) and 0 < len(value) <= 256 and value.isprintable()
+        def pane_list(value):
+            return isinstance(value, list) and len(value) <= 10 and all(map(pane_id, value))
+        if not pane_list(seed) or not isinstance(changes, list) or len(changes)>32:
+            raise HTTPException(422, "无效的会话分页")
+        for change in changes:
+            if not isinstance(change, dict) or not isinstance(change.get("key"), str) or not re.fullmatch(r"[0-9a-f]{32}", change["key"]):
+                raise HTTPException(422, "无效的分页操作")
+            if not ((set(change)=={"key","visit"} and pane_id(change["visit"])) or
+                    (set(change)=={"key","remove"} and pane_list(change["remove"]))):
+                raise HTTPException(422, "无效的分页操作")
+        return await asyncio.to_thread(home.workspace_tabs, seed, changes)
+
     @app.get("/api/prefs")
     async def read_prefs(request: Request):
         require_auth(request)
@@ -3401,14 +3631,12 @@ def create_app(
             raise HTTPException(status_code=400, detail="invalid JSON") from None
         if not isinstance(payload, dict):
             raise HTTPException(status_code=400, detail="expected an object of preferences")
-        allowed = {"theme", "sidebar", "preview", "prompt_card", "transfer", "pause_button", "manual_inspect"}
+        allowed = {"theme", "sidebar", "preview", "prompt_card", "transfer", "manual_inspect"}
         # preview = 侧栏悬停预览的延迟（off 关闭；1/2/3 秒）
         # Older clients still PUT prompt_card. This legacy screen poll is always off.
         # transfer = 下载文件时要不要把字节改走直连源站（off 就一律走当前页面/CF）
-        # pause_button = 顶栏「暂停实时刷新」按钮（实验性，默认 off）
         choices = {"sidebar": {"pane", "none"}, "preview": {"off", "1", "2", "3"},
-                   "prompt_card": {"off", "on"}, "transfer": {"off", "on"},
-                   "pause_button": {"off", "on"}, "manual_inspect": {"off", "on"}}
+                   "prompt_card": {"off", "on"}, "transfer": {"off", "on"}, "manual_inspect": {"off", "on"}}
         saved = home.get_prefs()
         for key, value in payload.items():
             if key not in allowed:
@@ -3726,12 +3954,15 @@ def create_app(
     async def index(request: Request):
         if not authenticated(request):
             return RedirectResponse(f"/login?next={quote(request.url.path + ('?' + request.url.query if request.url.query else ''))}", status_code=303)
+        return HTMLResponse(console_page(), headers={"Cache-Control": "no-store", "X-Console-Page": "1"})
+
+    def console_page() -> str:
         html = sidebar_page("index.html", "/")
         html = html.replace("__CONSOLE_BUNDLE_HASH__", CONSOLE_BUNDLE_HASH)
+        html = html.replace("__TERMINAL_BUNDLE_HASH__", TERMINAL_BUNDLE_HASH)
         html = html.replace("__CONSOLE_APP_HASH__", CONSOLE_APP_HASH)
         html = html.replace("__CONSOLE_CSS_HASH__", CONSOLE_CSS_HASH)
-        html = html.replace("__SERVER_VERSION__", SERVER_VERSION)
-        return HTMLResponse(html, headers={"Cache-Control": "no-store"})
+        return html.replace("__SERVER_VERSION__", SERVER_VERSION)
 
     @app.get("/shares")
     async def shares_page(request: Request):
@@ -3940,6 +4171,9 @@ def create_app(
         transport, actual_id = pane_transport(actual, prefer_agent=prefer_agent)
         pane = await asyncio.to_thread(pane_or_404, actual, prefer_agent=prefer_agent)
         try:
+            chat_attention.visit(actual)
+            if transport is tmux and "input" in grants["scopes"] and fed_policy.allows("input"):
+                wake_for_chat(pane, transport)
             payload = await asyncio.to_thread(transport.transcript, actual_id,
                                               max(1, min(limit, 1000)), False, pane)
         except (TmuxError, RuntimeError, OSError, ValueError) as exc:
@@ -4156,7 +4390,7 @@ def create_app(
         grants = require_fed(request, "admin")
         actual = fed_pane_or_403(grants, pane_id)
         host, _ = split_pane_ref(actual)
-        if payload.bot_id or payload.bot_name or (await asyncio.to_thread(pane_or_404, actual)).get("bot_chat"):
+        if payload.full_access or payload.trust_workspace or payload.bot_id or payload.bot_name or (await asyncio.to_thread(pane_or_404, actual)).get("bot_chat"):
             full_fed_grant(request, "admin")
         result = await create_session_impl(payload.model_copy(update={"host": host}), actual)
         visible = [p for p in result["panes"] if federation.pane_allowed(grants, p["id"])]
@@ -4529,12 +4763,12 @@ def create_app(
         with share_lock:
             rows = share_connection.execute(
                 "SELECT id,slug,pane_id,provider,session_id,title,created_at,expires_at,revoked_at,"
-                "password_hash,allow_input,allow_model_switch,allow_terminal FROM shares ORDER BY created_at DESC"
+                "password_hash,allow_input,allow_model_switch,allow_terminal,bot_id FROM shares ORDER BY created_at DESC"
             ).fetchall()
         now = time.time()
         return {"shares": [{
             "id": row["id"], "slug": row["slug"], "url": f"/share/{row['slug']}",
-            "pane_id": row["pane_id"], "provider": row["provider"], "session_id": row["session_id"],
+            "bot_id": row["bot_id"], "pane_id": row["pane_id"], "provider": row["provider"], "session_id": row["session_id"],
             "title": row["title"], "created_at": row["created_at"], "expires_at": row["expires_at"],
             "revoked": row["revoked_at"] is not None, "password_protected": bool(row["password_hash"]),
             "allow_input": bool(row["allow_input"]), "allow_model_switch": bool(row["allow_model_switch"]),
@@ -4549,6 +4783,8 @@ def create_app(
             row = share_connection.execute("SELECT * FROM shares WHERE id = ?", (share_id,)).fetchone()
         if row is None:
             raise HTTPException(404, "分享不存在")
+        if row["bot_id"] and (payload.allow_terminal or payload.allow_model_switch):
+            raise HTTPException(422, "Bot 分享仅支持只读或协作权限")
         if payload.allow_model_switch:
             if not row["session_id"]:
                 raise HTTPException(422, "当前分享没有可切换模型的聊天记录")
@@ -4605,17 +4841,46 @@ def create_app(
 
     @app.get("/share/{slug}")
     async def share_page(request: Request, slug: str):
-        row = get_share(slug)
+        headers = {"Cache-Control": "no-store", "Referrer-Policy": "no-referrer",
+                   "Content-Security-Policy": "frame-ancestors 'none'"}
+        notice = (WEB_DIR / "share.html").read_text(encoding="utf-8")
+        try:
+            row = get_share(slug, include_bot=True)
+        except HTTPException as exc:
+            # A person followed a link: say what happened in words, with the same status for programs.
+            state = "expired" if exc.status_code == 410 else "missing"
+            return HTMLResponse(notice.replace("__SHARE_STATE__", state), status_code=exc.status_code, headers=headers)
         unlocked = not row["password_hash"] or hmac.compare_digest(
             request.cookies.get(share_cookie_name(slug), ""), share_access_token(row)
         )
-        html = (WEB_DIR / "share.html").read_text().replace("__SHARE_SLUG__", json.dumps(slug)).replace(
-            "__SHARE_TITLE__", str(row["title"]).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
-        ).replace("__SHARE_CHAT__", "true" if row["session_id"] else "false").replace("__SHARE_UNLOCKED__", "true" if unlocked else "false").replace(
-            "__SHARE_ALLOW_INPUT__", "true" if row["allow_input"] else "false").replace(
-            "__SHARE_MODEL__", "true" if unlocked and row["allow_model_switch"] else "false").replace(
-            "__SHARE_TERMINAL__", "true" if unlocked and row["allow_terminal"] else "false")
-        return HTMLResponse(html, headers={"Cache-Control": "no-store"})
+        if not unlocked:
+            return HTMLResponse(notice.replace("__SHARE_STATE__", "locked"), headers=headers)
+        held = share_console.grants(row)
+        try:
+            # The pane list rides in the page when it is at hand, so the first paint needs no extra round trip.
+            listed = await asyncio.wait_for(asyncio.shield(asyncio.ensure_future(share_hosts(row, held))), 0.4)
+        except (asyncio.TimeoutError, HTTPException, TmuxError, RuntimeError, OSError, ValueError, KeyError,
+                federation.FederationError):
+            listed = None
+        # The visitor gets the console itself. share-mode.js sends its calls to /share/<slug>/c.
+        boot = json.dumps({
+            "slug": slug, "page": f"/share/{slug}", "base": f"/share/{slug}/c", "title": row["title"],
+            "kind": "bot" if row["bot_id"] else "pane", "grants": sorted(held),
+            "relay": bool(row["session_id"]), "pane": row["pane_id"] or "",
+            "quiet": share_console.quiet(), "hosts": listed,
+        }, ensure_ascii=False).replace("<", "\\u003c")
+        head = ("<head><script>window.TmuxShare=" + boot + "</script>"
+                f'<script src="/assets/share-mode.js?v={SHARE_MODE_HASHES["js"]}"></script>'
+                f'<link rel="stylesheet" href="/assets/share-mode.css?v={SHARE_MODE_HASHES["css"]}">')
+        return HTMLResponse(console_page().replace("<head>", head, 1), headers={**headers, "X-Share-Unlocked": "1", "X-Console-Page": "1"})
+
+    @app.get("/assets/share-mode.{kind}")
+    async def share_mode_asset(kind: str):
+        """What turns the console into a share visitor's view: scoped transport and trimmed chrome."""
+        if kind not in SHARE_MODE_ASSETS:
+            raise HTTPException(404, "asset not found")
+        return Response(SHARE_MODE_ASSETS[kind], media_type="text/css" if kind == "css" else "text/javascript",
+                        headers={"Cache-Control": "no-store"})
 
     @app.get("/share-assets/marked.esm.js")
     async def share_marked_asset():
@@ -4627,7 +4892,7 @@ def create_app(
 
     @app.post("/share/{slug}/login")
     async def share_login(request: Request, slug: str):
-        row = get_share(slug)
+        row = get_share(slug, include_bot=True)
         if not row["password_hash"]:
             return RedirectResponse(f"/share/{slug}", status_code=303)
         rate_key = login_key(request, f"share:{slug}")
@@ -4907,6 +5172,7 @@ def create_app(
     async def read_share_transcript(row, limit, sig=""):
         pane = await asyncio.to_thread(pane_or_404, row["pane_id"])
         transport, actual_pane_id = pane_transport(row["pane_id"])
+        chat_attention.visit(row["pane_id"])
         grants = share_flags(row)
         resend_state = resend_manager.status(row["pane_id"])
         if not row["session_id"]:
@@ -4985,9 +5251,11 @@ def create_app(
         else:
             catalog = await shared_catalog(row)
             options = {(route["provider"], model) for route in catalog["groups"] for model in route["models"]}
+            chosen = (payload.provider, payload.model)
             if not options:
-                options = {("", model) for model in catalog["presets"]}
-            if catalog["picker_only"] or (payload.provider, payload.model) not in options:
+                # Presets belong to no provider; the console labels the group itself.
+                options, chosen = {("", model) for model in catalog["presets"]}, ("", payload.model)
+            if catalog["picker_only"] or chosen not in options:
                 raise HTTPException(422, "请选择此会话提供的模型")
         # Discovery may involve remote I/O. Check the grant and session again before writing.
         row, pane = await shared_target(request, slug, "allow_model_switch")
@@ -5170,6 +5438,11 @@ def create_app(
         return FileResponse(WEB_DIR / "assets" / "composer-files.js", media_type="text/javascript",
                             headers={"Cache-Control": "no-store"})
 
+    @app.get("/assets/home-card-detail.js")
+    async def home_card_detail_script() -> FileResponse:
+        return FileResponse(WEB_DIR / "assets" / "home-card-detail.js", media_type="text/javascript",
+                            headers={"Cache-Control": "no-store"})
+
     @app.get("/assets/pane-preview.css")
     async def pane_preview_stylesheet() -> FileResponse:
         """The hover preview panel shared by the home cards and the sidebar rows."""
@@ -5288,6 +5561,12 @@ def create_app(
         return Response(content=CONSOLE_BUNDLE_BYTES, media_type="application/javascript",
                         headers={"Cache-Control": "no-store"})
 
+    @app.get("/assets/terminal.bundle.js")
+    async def terminal_bundle() -> Response:
+        """The terminal library, loaded on demand; immutable under its content-hash ?v=."""
+        return Response(content=TERMINAL_BUNDLE_BYTES, media_type="application/javascript",
+                        headers={"Cache-Control": "no-store"})
+
     @app.get("/assets/console-app.js")
     async def console_app() -> Response:
         """The console app module (was a 156KB inline script in index.html).
@@ -5308,6 +5587,12 @@ def create_app(
         return Response(content=CONSOLE_CSS_BYTES, media_type="text/css",
                         headers={"Cache-Control": "no-store"})
 
+    @app.get("/assets/art/{filename}")
+    async def workspace_art(filename: str) -> FileResponse:
+        if filename not in {"tidal-720.webp", "soundings-360.webp", "soundings-720.webp", "bot-workshop-492.webp"}:
+            raise HTTPException(status_code=404, detail="illustration not found")
+        return FileResponse(WEB_DIR / "assets" / filename, media_type="image/webp")
+
     @app.get("/assets/app-icon.svg")
     async def app_icon_svg() -> FileResponse:
         return FileResponse(WEB_DIR / "app-icon.svg", media_type="image/svg+xml")
@@ -5325,15 +5610,14 @@ def create_app(
         return FileResponse(WEB_DIR / f"app-icon-{size}.png", media_type="image/png")
 
     @app.get("/assets/xterm/{filename}")
-    async def xterm_asset(request: Request, filename: str):
-        require_auth(request)
+    async def xterm_asset(filename: str):
+        # The vendored libraries are public like the console's own scripts: a share visitor loads them too.
         if filename not in {"xterm.css", "xterm.js", "addon-fit.js"}:
             raise HTTPException(status_code=404, detail="asset not found")
         return FileResponse(WEB_DIR / "vendor" / "xterm" / filename)
 
     @app.get("/assets/mermaid/{filename}")
-    async def mermaid_asset(request: Request, filename: str):
-        require_auth(request)
+    async def mermaid_asset(filename: str):
         if filename != "mermaid.min.js":
             raise HTTPException(status_code=404, detail="asset not found")
         return FileResponse(WEB_DIR / "vendor" / "mermaid" / filename,
@@ -5341,13 +5625,11 @@ def create_app(
                             headers={"Cache-Control": "public, max-age=604800"})
 
     @app.get("/assets/ansi_up.js")
-    async def ansi_up_asset(request: Request):
-        require_auth(request)
+    async def ansi_up_asset():
         return FileResponse(WEB_DIR / "vendor" / "ansi_up" / "ansi_up.js", media_type="text/javascript")
 
     @app.get("/assets/marked.esm.js")
-    async def marked_asset(request: Request):
-        require_auth(request)
+    async def marked_asset():
         return FileResponse(WEB_DIR / "vendor" / "marked" / "marked.esm.js", media_type="text/javascript")
 
     @app.get("/api/panes")
@@ -5493,21 +5775,29 @@ def create_app(
     @app.get("/api/hosts")
     async def list_hosts(request: Request, refresh: int = 0, host: str = ""):
         require_auth(request)
+        return await hosts_payload(refresh, host)
+
+    async def hosts_payload(refresh=0, host=""):
+        async def with_chats(snapshot):
+            if manager.is_enabled("dsh"):
+                return await manager.loaded["dsh"].with_chat_sessions(snapshot)
+            return snapshot
+
         cached = hosts_snapshot["value"]
         if host and refresh and cached is not None:
             refreshed = await refresh_one_host(host, cached)
             if refreshed is not None:
-                return number_panes(refreshed)
+                return await with_chats(number_panes(refreshed))
         if cached is not None and not refresh:
             # A warm snapshot answers at once; an expired one still
             # answers at once, because the ping+listing sweep now runs
             # behind the request instead of inside it. The panes a slow
             # host could not refresh are already kept from the last sweep.
             if (time.time() - hosts_snapshot["at"]) < hosts_snapshot["ttl"]:
-                return number_panes(cached)
+                return await with_chats(number_panes(cached))
             hosts_refresh()
-            return number_panes(cached)
-        return await asyncio.shield(hosts_refresh())
+            return await with_chats(number_panes(cached))
+        return await with_chats(await asyncio.shield(hosts_refresh()))
 
     def mcp_validation_error(exc: ValidationError) -> McpToolError:
         """Pydantic input errors are tool errors, not 500s."""
@@ -5726,8 +6016,11 @@ def create_app(
                 result = await perform_relay_ask(RelayAskRequest(
                     target=target, question=question[:20000], timeout=timeout,
                     force=bool(arguments.get("force", False)),
-                    source=str(arguments.get("source") or "mcp"), caller=str(arguments.get("caller") or ""),
+                    source=str(arguments.get("source") or "mcp"), caller=mcp_relay.checked_caller(arguments.get("caller")),
+                    require_caller=True,
                 ))
+            except ValueError as exc:
+                raise McpToolError(str(exc)) from exc
             except RelayTimeoutError as exc:
                 raise McpToolError(str(exc), exc.tail) from exc
             except HTTPException as exc:
@@ -5752,14 +6045,12 @@ def create_app(
                 raise McpToolError("target and text are required")
             try:
                 returning = mcp_relay.wants_result(arguments)
-                if returning and not str(arguments.get("caller") or "").strip():
-                    raise ValueError("return_result requires caller; supply your host-scoped pane or handle")
                 if returning and len(text) > 20000:
                     raise ValueError("text exceeds 20000 characters")
                 result = await perform_relay_message(RelayMessageRequest(
                     target=target, text=text[:20000], delegate=returning or arguments.get("delegate") is True,
                     return_result=returning, agent_only=returning, submit=bool(arguments.get("submit", True)),
-                    caller=str(arguments.get("caller") or "")), retry=False)
+                    caller=mcp_relay.checked_caller(arguments.get("caller")), require_caller=True), retry=False)
             except ValueError as exc:
                 raise McpToolError(str(exc)) from exc
             except HTTPException as exc:
@@ -6111,7 +6402,7 @@ def create_app(
             if grant is not None:
                 return reply({"tools": [mcp_file_grants.schema(grant)]})
             plugin_tools = plugin_manager["mgr"].tool_schemas() if plugin_manager.get("mgr") else []
-            return reply({"tools": mcp_relay.tool_schemas(require_project_caller=True, shared=authenticated(request)) + plugin_tools})
+            return reply({"tools": mcp_relay.tool_schemas(require_project_caller=True, require_relay_caller=True, shared=authenticated(request)) + plugin_tools})
         if method == "tools/call":
             params = payload.get("params") or {}
             try:
@@ -6375,13 +6666,21 @@ def create_app(
         return [dict(item) for item in found]
 
     async def local_bot_catalog(refresh):
-        return {"agents": await agents_for("localhost", refresh), "bots": await asyncio.to_thread(bot_home.listing),
+        return {"launch_permissions": list(agent_catalog.FULL_ACCESS_FLAGS),
+                "agents": await agents_for("localhost", refresh), "bots": await asyncio.to_thread(bot_home.listing),
                 "bot_agents": list(bot_home.PROFILES)}
 
     @app.get("/api/fed/bots")
     async def fed_bot_catalog(request: Request, refresh: bool = False):
         full_fed_grant(request, "admin")
         return await local_bot_catalog(refresh)
+
+    @app.post("/api/fed/harness-sessions", status_code=201)
+    async def fed_harness_session(request: Request, payload: SessionCreateRequest, anchor: str = ""):
+        full_fed_grant(request, "admin")
+        if anchor and not PANE_RE.fullmatch(anchor):
+            raise HTTPException(422, "需要本机窗格")
+        return await create_session_impl(payload.model_copy(update={"host": "localhost"}), anchor)
 
     @app.post("/api/fed/bot-chats", status_code=201)
     async def fed_bot_chat(request: Request, payload: SessionCreateRequest, anchor: str = ""):
@@ -6391,7 +6690,7 @@ def create_app(
         return await create_session_impl(payload.model_copy(update={"host":"localhost"}), anchor)
 
     async def bot_document_for(host_id, ident, kind, update=None):
-        if not bot_home.ID.fullmatch(ident) or kind not in ("soul", "memory"):
+        if not bot_home.ID.fullmatch(ident) or kind not in ("soul", "user", "memory"):
             raise HTTPException(404, "未知 Bot 文档")
         try:
             if host_id == "localhost":
@@ -6443,6 +6742,31 @@ def create_app(
         require_auth(request)
         return await remove_bot_for(host_id, ident)
 
+    async def import_bot_tools(host_id, ident, payload):
+        try:
+            if host_id == "localhost":
+                return await asyncio.to_thread(bot_home.import_tools, ident, payload.inherit_skills, payload.inherit_mcp)
+            transport = fed_transport(host_id)
+            if not transport or not transport.node["enabled"]:
+                raise HTTPException(403, "需要已启用的子节点")
+            return await asyncio.to_thread(transport.client.bot_document, ident, "tools", payload.model_dump())
+        except federation.FederationAccessError as exc:
+            raise HTTPException(403, "子节点未授予整机管理权限") from exc
+        except federation.FederationError as exc:
+            raise HTTPException(503, "子节点无法导入工具") from exc
+        except (OSError, ValueError, TypeError, AttributeError) as exc:
+            raise HTTPException(422, "无法导入，请检查所属主机与 Bot 的工具配置") from exc
+
+    @app.post("/api/fed/bots/{ident}/tools")
+    async def fed_bot_tools(request: Request, ident: str, payload: BotToolImport):
+        full_fed_grant(request, "admin")
+        return await import_bot_tools("localhost", ident, payload)
+
+    @app.post("/api/hosts/{host_id}/bots/{ident}/tools")
+    async def host_bot_tools(request: Request, host_id: str, ident: str, payload: BotToolImport):
+        require_auth(request)
+        return await import_bot_tools(host_id, ident, payload)
+
     @app.get("/api/fed/bots/{ident}/{kind}")
     async def fed_read_bot_document(request: Request, ident: str, kind: str):
         full_fed_grant(request, "admin")
@@ -6457,6 +6781,412 @@ def create_app(
     async def read_bot_document(request: Request, host_id: str, ident: str, kind: str):
         require_auth(request)
         return await bot_document_for(host_id, ident, kind)
+
+    async def run_bot_workspace(host, ident, op):
+        async def start(bot_id, chat, instance):
+            result = await create_session_impl(SessionCreateRequest(
+                name="chat", bot_id=bot_id, chat_id=chat, keep_open=False), bot_instance=instance)
+            if not result["panes"]:
+                raise HTTPException(409, "未确认 Chat 已启动，请用同一请求重试")
+        async def manage(action, current):
+            target = await asyncio.to_thread(current, action.action not in ("rename", "remove"))
+            pid = target["id"]
+            if action.action == "remove":
+                await kill_pane_impl(pid)
+                return {"removed": True}
+            if action.action == "rename":
+                if len(action.content) > MAX_PANE_NAME or (action.content and not action.content.isprintable()):
+                    raise HTTPException(422, "请输入有效的 Chat 名称")
+                await name_pane_impl(pid, PaneNameRequest(name=action.content.strip()))
+                return {"renamed": True}
+            if action.action == "interrupt":
+                await asyncio.to_thread(tmux.send_key, pid, interrupt_key(pane_provider(target)), pane=target)
+                return {"interrupted": True}
+            catalog = await shared_catalog({"pane_id": pid})
+            if action.action == "models":
+                return catalog
+            options = {(r["provider"], m) for r in catalog["groups"] for m in r["models"]}
+            chosen = (action.provider, action.model)
+            if not options:
+                options, chosen = {("", m) for m in catalog["presets"]}, ("", action.model)
+            if catalog["picker_only"] or chosen not in options or not action.model:
+                raise HTTPException(422, "请选择此 Chat 提供的模型")
+            target = await asyncio.to_thread(current)
+            await apply_pane_model(pid, target, ModelSwitchRequest(model=action.model, provider=action.provider))
+            return {"submitted": True}
+
+        try:
+            if host == "localhost":
+                return await bot_workspace.perform(ident, op, tmux, start, pane_provider, read_pane_transcript, manage)
+            node = fed_node(host)
+            if not node or not node["enabled"]:
+                raise HTTPException(403, "Bot 所属节点未启用")
+            return await asyncio.to_thread(federation.FedTransport(node).client.bot_workspace,
+                                           ident, op.model_dump())
+        except (bot_home.DocumentConflict, federation.FederationConflict) as exc:
+            raise HTTPException(409, "文档或 Chat 已变更，请保留草稿后重新读取") from exc
+        except federation.FederationAccessError as exc:
+            raise HTTPException(403, "子节点未授予 Bot 管理权限") from exc
+        except federation.FederationError as exc:
+            raise HTTPException(503, "子节点 Bot 分享接口不可用，请检查版本与连接") from exc
+        except (OSError, ValueError, RuntimeError) as exc:
+            raise HTTPException(409, "Bot、文档或 Chat 当前不可用") from exc
+
+    @app.post("/api/fed/bot-workspaces/{ident}")
+    async def fed_bot_workspace(request: Request, ident: str, payload: bot_workspace.NodeAction):
+        full_fed_grant(request, "admin")
+        return await run_bot_workspace("localhost", ident, payload)
+
+    @app.post("/api/hosts/{host}/bots/{ident}/share-link", status_code=201)
+    async def invite_bot(request: Request, host: str, ident: str, payload: bot_workspace.Invite):
+        require_auth(request)
+        info = await run_bot_workspace(host, ident, bot_workspace.NodeAction(action="inspect"))
+        now = time.time()
+        slug = "bot-" + secrets.token_hex(16)
+        password_hash = await asyncio.to_thread(hash_share_password, payload.password) if payload.password else None
+        with share_lock, share_connection:
+            share_connection.execute(
+                "INSERT INTO shares(id,slug,pane_id,provider,session_id,title,password_hash,created_at,"
+                "expires_at,allow_input,bot_host,bot_id,bot_instance) VALUES(?,?,'','','',?,?,?,?,?,?,?,?)",
+                (secrets.token_hex(16), slug, info["title"], password_hash, now, now + payload.expires_in,
+                 payload.writable, host, ident, info["instance"]))
+        return {"url": f"/share/{slug}"}
+
+    def limit_bot_share_starts(row, chat):
+        if not bot_home.ID.fullmatch(chat):
+            raise HTTPException(422, "无效的 Chat 编号")
+        with share_lock, share_connection:
+            now = time.time()
+            share_connection.execute("DELETE FROM bot_share_starts WHERE at < ?", (now - 60,))
+            prior = share_connection.execute("SELECT chat FROM bot_share_starts WHERE share=?", (row["id"],)).fetchall()
+            if chat not in {item["chat"] for item in prior}:
+                if len(prior) >= 8:
+                    raise HTTPException(429, "新建 Chat 过于频繁，请稍后再试")
+                share_connection.execute("INSERT INTO bot_share_starts VALUES(?,?,?)", (row["id"], chat, now))
+
+    @app.post("/share/{slug}/api/bot")
+    async def shared_bot_action(request: Request, slug: str, payload: bot_workspace.Action):
+        row = get_share(slug, include_bot=True)
+        if not row["bot_id"] or payload.action == "inspect":
+            raise HTTPException(404, "未知 Bot 分享操作")
+        require_share_access(request, row)
+        if request.headers.get("sec-fetch-site") == "cross-site" or not request.headers.get(
+                "content-type", "").lower().startswith("application/json"):
+            raise HTTPException(403, "请从 Bot 分享页操作")
+        if payload.action not in ("list", "document", "history", "models") and not row["allow_input"]:
+            raise HTTPException(403, "此 Bot 分享为只读")
+        if payload.action == "create":
+            limit_bot_share_starts(row, payload.chat)
+        op = bot_workspace.NodeAction(**payload.model_dump(), instance=row["bot_instance"])
+        result = await run_bot_workspace(row["bot_host"], row["bot_id"], op)
+        current = get_share(slug, include_bot=True)
+        require_share_access(request, current)
+        if current["id"] != row["id"]:
+            raise HTTPException(410, "原分享已失效")
+        return JSONResponse(dict(result, title=row["title"], writable=bool(current["allow_input"])),
+                            headers={"Cache-Control": "no-store"})
+
+    # ---------------------------------------------- the console, as a share visitor reaches it
+    # /share/<slug> serves the ordinary console. Its requests arrive under /share/<slug>/c and are
+    # answered only when share_console lists them, against the panes the share covers.
+    share_members: dict[str, tuple[float, dict]] = {}
+    share_refreshed: dict[str, float] = {}
+    share_sessions: dict[str, float] = {}
+
+    async def share_panes(row, fresh=False) -> dict:
+        """Pane reference -> Bot Chat id (empty for a single shared pane)."""
+        if not row["bot_id"]:
+            return {row["pane_id"]: ""}
+        hit = share_members.get(row["id"])
+        if hit and not fresh and time.monotonic() - hit[0] < 2:
+            return hit[1]
+        listed = await run_bot_workspace(row["bot_host"], row["bot_id"], bot_workspace.NodeAction(
+            action="list", instance=row["bot_instance"]))
+        prefix = "" if row["bot_host"] == "localhost" else row["bot_host"] + "~"
+        panes = {prefix + chat["pane"]: chat["chat"] for chat in listed["chats"] if chat.get("pane")}
+        if len(share_members) > 256:
+            share_members.clear()
+        share_members[row["id"]] = (time.monotonic(), panes)
+        return panes
+
+    async def share_pane_guard(row, pane_id, fresh=False) -> str:
+        members = await share_panes(row, fresh)
+        if pane_id not in members:
+            raise HTTPException(404, "此分享中没有该会话")
+        if not row["bot_id"] and row["session_id"]:
+            # Reads poll every second or two; one session check covers them for a moment. Writes always check.
+            if fresh or time.monotonic() - share_sessions.get(row["id"], 0) > 3:
+                await asyncio.to_thread(validate_shared_session, row)
+                if len(share_sessions) > 256:
+                    share_sessions.clear()
+                share_sessions[row["id"]] = time.monotonic()
+        return members[pane_id]
+
+    def bot_op(row, action, **fields):
+        return run_bot_workspace(row["bot_host"], row["bot_id"], bot_workspace.NodeAction(
+            action=action, instance=row["bot_instance"], **fields))
+
+    async def share_body(request, model):
+        try:
+            return model(**await request.json())
+        except (ValueError, TypeError, ValidationError) as exc:
+            raise HTTPException(422, "请求内容无效") from exc
+
+    class ShareForward(Response):
+        """Hand an approved call to the console's own route."""
+
+        def __init__(self, path, wake=False):
+            super().__init__()
+            self.path, self.wake = path, wake
+
+        async def __call__(self, scope, receive, send):
+            inner = {key: value for key, value in scope.items() if key not in ("path_params", "route", "endpoint")}
+            inner.update({"path": self.path, "raw_path": quote(self.path).encode(), "tmuxweb.share": True,
+                          "tmuxweb.share_wake": self.wake})
+            await app.router(inner, receive, send)
+
+    async def share_hosts(row, held):
+        members = await share_panes(row)
+        payload = await hosts_payload()
+        listed = {pane["id"] for host in payload.get("hosts", []) for pane in host.get("panes", [])}
+        if not members.keys() <= listed and time.monotonic() - share_refreshed.get(row["id"], 0) > 5:
+            # A Chat this visitor just opened is not in the cached directory yet.
+            if len(share_refreshed) > 256:
+                share_refreshed.clear()
+            share_refreshed[row["id"]] = time.monotonic()
+            host = row["bot_host"] if row["bot_id"] else split_pane_ref(row["pane_id"])[0]
+            payload = await hosts_payload(1, host)
+        hosts = []
+        for host in payload.get("hosts", []):
+            panes = [share_console.present(pane, held, "" if row["bot_id"] else row["title"])
+                     for pane in host.get("panes", []) if pane["id"] in members]
+            if panes or host["id"] == row["bot_host"]:
+                # A Bot without Chats still has its host, so the console shows an empty Bot rather than an error.
+                hosts.append({"id": host["id"], "name": "共享", "kind": host.get("kind"), "status": "online",
+                              "panes": panes, "listing_state": host.get("listing_state"),
+                              "panes_observed_at": host.get("panes_observed_at")})
+        return {"hosts": hosts}
+
+    async def share_status(row, held):
+        members = await share_panes(row)
+        states = await asyncio.to_thread(pane_states_cached, 0.5, 30.0, True)
+        rows = status_rows([item for item in states if item.get("id") in members])
+        for item in rows:
+            if "chat" not in held:
+                item["provider"] = None
+            if "input" not in held:
+                item.update(needs_input=False, prompt=None, native_probe=False)
+        return {"observed_at": pane_state_cache["at"], "outbound": [], "panes": rows}
+
+    async def share_local(request, slug, row, held, name, params):
+        pane_id, bot = params.get("pane"), row["bot_id"]
+        if name == "hosts":
+            return await share_hosts(row, held)
+        if name == "status":
+            return await share_status(row, held)
+        if name == "relay-history":
+            return {"calls": [], "revision": ""}
+        if name == "queue":
+            await share_pane_guard(row, pane_id)
+            return ShareForward(request.url.path.removeprefix(f"/share/{slug}/c")) if "input" in held else {
+                "pane": pane_id, "items": []}
+        if name == "nodes":
+            remote = bot and row["bot_host"] != "localhost"
+            return {"nodes": [{"id": row["bot_host"], "enabled": True, "label": "共享节点", "prefix": ""}] if remote else []}
+        if name == "agents":
+            bots = []
+            if bot and params["host"] == row["bot_host"]:
+                info = await run_bot_workspace(row["bot_host"], bot, bot_workspace.NodeAction(action="inspect"))
+                if info["instance"] != row["bot_instance"]:
+                    raise HTTPException(410, "原 Bot 已变更，请联系分享者")
+                bots = [{"id": bot, "name": info["title"], "agent": info.get("agent", "")}]
+            return {"host": params["host"], "agents": [], "bots": bots, "bot_agents": [],
+                    "allow_bot_create": False, "launch_permissions": []}
+        if name in ("models", "model"):
+            if name not in held:
+                raise HTTPException(403, "此分享未开放该操作")
+            payload = await share_body(request, ModelSwitchRequest) if name == "model" else None
+            chat = await share_pane_guard(row, pane_id, fresh=name == "model")
+            if not bot:
+                return await (share_model(request, slug, payload) if payload else share_models(request, slug))
+            if payload is None:
+                return await bot_op(row, "models", chat=chat)
+            await bot_op(row, "model", chat=chat, model=payload.model, provider=payload.provider)
+            return {"status": "sent", "pane": pane_id, "model": payload.model}
+        if not bot or params.get("host", row["bot_host"]) != row["bot_host"] or params.get("bot", bot) != bot:
+            raise HTTPException(403, "此分享未开放该操作")
+        if name == "document":
+            return await bot_op(row, "document", kind=params["kind"])
+        if "manage" not in held:
+            raise HTTPException(403, "此 Bot 分享为只读")
+        if name == "save":
+            update = await share_body(request, BotDocumentUpdate)
+            return await bot_op(row, "save", kind=params["kind"], content=update.content, revision=update.revision)
+        wanted = await share_body(request, SessionCreateRequest)
+        if wanted.bot_id != bot or wanted.host != row["bot_host"] or wanted.bot_name:
+            raise HTTPException(403, "此分享只能在该 Bot 中新建 Chat")
+        limit_bot_share_starts(row, wanted.chat_id)
+        await bot_op(row, "create", chat=wanted.chat_id)
+        opened = [ref for ref, chat in (await share_panes(row, fresh=True)).items() if chat == wanted.chat_id]
+        return JSONResponse({"panes": [{"id": ref} for ref in opened]}, status_code=201)
+
+    @app.api_route("/share/{slug}/c/{path:path}", methods=["GET", "POST", "PUT", "PATCH", "DELETE"])
+    async def share_console_call(request: Request, slug: str, path: str):
+        row = get_share(slug, include_bot=True)
+        require_share_access(request, row)
+        if request.method != "GET" and request.headers.get("sec-fetch-site") == "cross-site":
+            raise HTTPException(403, "请从分享页操作")
+        held = share_console.grants(row)
+        # The page reloads itself when the owner changes what this share allows.
+        headers = {"Cache-Control": "no-store", "X-Share-Grants": ",".join(sorted(held))}
+        quiet = share_console.EMPTY.get((request.method, path))
+        if quiet is not None:
+            return JSONResponse(quiet, headers=headers)
+        found = share_console.route(request.method, path)
+        if found is None:
+            raise HTTPException(403, "此分享未开放该操作")
+        kind, name, params = found
+        if kind == "local":
+            result = await share_local(request, slug, row, held, name, params)
+            current = get_share(slug, include_bot=True)
+            require_share_access(request, current)
+            if current["id"] != row["id"]:
+                raise HTTPException(410, "原分享已失效")
+            return result if isinstance(result, Response) else JSONResponse(result, headers=headers)
+        if name == "chat" and "chat" not in held and path.endswith("/transcript"):
+            # A screen share has no conversation: answer as a plain shell pane does, and the console shows the screen.
+            raise HTTPException(409, "structured transcript is not supported for this pane")
+        if name and name not in held:
+            raise HTTPException(403, "此分享未开放该操作")
+        if "pane" in params:
+            await share_pane_guard(row, params["pane"], fresh=request.method != "GET")
+        # Reading a sleeping conversation shows its history. Only a visitor who may type wakes it.
+        return ShareForward("/" + path, wake="input" in held)
+
+    async def share_socket(websocket, slug, pane_id, need):
+        """Check a socket against the share before accepting it; None means it was refused."""
+        try:
+            row = get_share(slug, include_bot=True)
+            require_share_access(websocket, row)
+            if need not in share_console.grants(row):
+                raise HTTPException(403, "此分享未开放该操作")
+            await share_pane_guard(row, pane_id)
+        except HTTPException as exc:
+            await websocket.close(code=4401 if exc.status_code == 401 else 4403)
+            return None
+        return row
+
+    @app.websocket("/share/{slug}/c/ws/panes/{pane_id}")
+    async def share_stream(websocket: WebSocket, slug: str, pane_id: str):
+        if await share_socket(websocket, slug, pane_id, "screen"):
+            await stream_pane_frames(websocket, pane_id)
+
+    @app.websocket("/share/{slug}/c/ws/terminal/{pane_id}")
+    async def share_terminal_socket(websocket: WebSocket, slug: str, pane_id: str, cols: int = 100, rows: int = 30):
+        """The console's terminal protocol over this one pane.
+
+        The owner's terminal attaches a tmux client, which can reach every
+        session on the host. A visitor gets the pane's screen redrawn from
+        captures, and typing is limited to text and the keys a share may press.
+        """
+        row = await share_socket(websocket, slug, pane_id, "terminal")
+        if row is None:
+            return
+        await websocket.accept()
+        transport, actual = pane_transport(pane_id)
+        remote = isinstance(transport, federation.FedTransport)
+        size = {"rows": max(4, min(rows, 200))}
+        wake = asyncio.Event()
+
+        def current(need):
+            live = get_share(slug, include_bot=True)
+            require_share_access(websocket, live)
+            if live["id"] != row["id"] or need not in share_console.grants(live):
+                raise HTTPException(403, "此分享未开放该操作")
+            return live
+
+        def screen():
+            if remote:
+                return transport.client.shared_screen(actual)["content"]
+            reader = getattr(transport, "capture_ansi", transport.capture)
+            return reader(actual, 100, pane=pane_or_404(pane_id), visible_only=True)
+
+        def press(steps):
+            pane = None if remote else pane_or_404(pane_id)
+            for kind, value in steps:
+                if remote and kind == "text":
+                    transport.client.shared_input(actual, value, False)
+                elif remote:
+                    transport.client.shared_key(actual, value)
+                elif kind == "text":
+                    transport.send(actual, value, False, pane=pane)
+                else:
+                    transport.send_key(actual, value, pane=pane)
+
+        async def paint():
+            shown, rows_shown, checked, misses, idle = None, None, time.monotonic(), 0, 0.5
+            while True:
+                live = current("terminal")
+                if time.monotonic() - checked > 5:
+                    await share_pane_guard(live, pane_id, fresh=True)
+                    checked = time.monotonic()
+                try:
+                    content = await asyncio.to_thread(screen)
+                    misses = 0
+                except (TmuxError, RuntimeError, OSError, ValueError, KeyError, federation.FederationError):
+                    misses += 1
+                    if misses >= 8:
+                        raise
+                    content = None
+                frame = (content, size["rows"])
+                if content is not None and frame != shown:
+                    # A resize starts over; otherwise only the changed rows travel.
+                    before = rows_shown if shown is not None and shown[1] == size["rows"] else None
+                    data = share_console.repaint(content, size["rows"], before)
+                    if data:
+                        await websocket.send_bytes(data)
+                    rows_shown = share_console.screen_rows(content, size["rows"])
+                    shown, idle = frame, 0.4
+                else:
+                    idle = min(2.0, idle * 1.4)     # a still screen is polled less and less often
+                wake.clear()
+                try:
+                    await asyncio.wait_for(wake.wait(), idle if misses == 0 else min(5.0, 0.8 * misses))
+                    await asyncio.sleep(0.08)      # let the pane echo the key before the next capture
+                    idle = 0.4
+                except asyncio.TimeoutError:
+                    pass
+
+        async def receive():
+            while True:
+                message = json.loads(await websocket.receive_text())
+                if message.get("type") == "resize":
+                    size["rows"] = max(4, min(int(message.get("rows", 30)), 200))
+                elif message.get("type") == "input" and isinstance(message.get("data"), str):
+                    try:
+                        live = current("input")
+                    except HTTPException:
+                        continue                    # a read-only visitor's keys go nowhere
+                    await share_pane_guard(live, pane_id, fresh=True)
+                    await asyncio.to_thread(press, share_console.keystrokes(message["data"][:4096]))
+                wake.set()
+
+        tasks = [asyncio.create_task(paint()), asyncio.create_task(receive())]
+        try:
+            done, _ = await asyncio.wait(tasks, timeout=900, return_when=asyncio.FIRST_COMPLETED)
+            for task in done:
+                task.result()
+        except (WebSocketDisconnect, HTTPException, json.JSONDecodeError, TmuxError, RuntimeError, OSError,
+                ValueError, KeyError, federation.FederationError):
+            pass
+        finally:
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            try:
+                await websocket.close()
+            except (RuntimeError, OSError, WebSocketDisconnect):
+                pass                                # the visitor already left
 
     @app.post("/api/hosts/{host_id}/bots/{ident}/{kind}")
     async def save_bot_document(request: Request, host_id: str, ident: str, kind: str, payload: BotDocumentUpdate):
@@ -6480,11 +7210,12 @@ def create_app(
         agents = await agents_for(host_id, refresh=refresh)
         local_chat = host_id == "localhost" and sys.platform.startswith("linux")
         return {"host": host_id, "agents": agents, "kimi_chat": local_chat,
+                "launch_permissions": list(agent_catalog.FULL_ACCESS_FLAGS),
                 **({"bots":await asyncio.to_thread(bot_home.listing), "bot_agents":list(bot_home.PROFILES)}
                    if host_id == "localhost" else {}),
                 "structured_chat": ["claude", "kimi"] if local_chat else []}
 
-    async def create_session_impl(payload: SessionCreateRequest, window_anchor: str = "") -> dict:
+    async def create_session_impl(payload: SessionCreateRequest, window_anchor: str = "", *, bot_instance="") -> dict:
         """Create a detached tmux session on the local host or a remote one.
 
         ``agent`` is optional: when given (and installed on that host) the session
@@ -6505,14 +7236,17 @@ def create_app(
             transport, host_id = runner_for(host), payload.host
         in_session = ""
         bot_request = bool(payload.bot_name or payload.bot_id)
-        if isinstance(transport, federation.FedTransport) and (window_anchor or bot_request):
+        if isinstance(transport, federation.FedTransport) and (window_anchor or bot_request or payload.agent):
             if not transport.node["enabled"]:
                 raise HTTPException(403, "该联邦节点已停用")
             if payload.bot_name and not transport.node["allow_bot_create"]:
                 raise HTTPException(403, "这台子节点已关闭新建 Bot")
             args = payload.model_dump(exclude={"host"})
             try:
-                if bot_request:
+                if payload.full_access or payload.trust_workspace or (payload.agent and not window_anchor and not bot_request):
+                    raw = transport.raw_pane(window_anchor) if window_anchor else ""
+                    child = await asyncio.to_thread(transport.client.harness_session, args, raw)
+                elif bot_request:
                     raw_anchor = transport.raw_pane(window_anchor) if window_anchor else ""
                     child = await asyncio.to_thread(transport.client.bot_chat, args, raw_anchor)
                 else:
@@ -6553,6 +7287,11 @@ def create_app(
                 normalize_session_name(payload.name)
             except (ValueError, OSError) as exc:
                 raise HTTPException(422, str(exc)) from exc
+        wanted = payload.agent.strip().lower()
+        if (payload.full_access or payload.trust_workspace) and wanted not in agent_catalog.FULL_ACCESS_FLAGS:
+            raise HTTPException(422, "这个 harness 不支持启动授权选项")
+        if payload.trust_workspace and not bot_request and (not payload.path.strip() or payload.agent_args.strip()):
+            raise HTTPException(422, "自动信任需要指定工作目录，并留空自定义启动参数")
         command = None
         managed = payload.structured_chat or payload.kimi_chat
         if managed and (payload.agent not in ("claude", "kimi") or payload.kimi_chat and payload.agent != "kimi"
@@ -6572,22 +7311,26 @@ def create_app(
             try:
                 # 绝对路径：tmux pane 的 PATH 不一定和 ssh 探测时看到的一样
                 command = agent_catalog.command_for(payload.agent, payload.agent_args,
-                                                    binary=installed[wanted].get("path", ""))
+                                                    binary=installed[wanted].get("path", ""),
+                                                    full_access=payload.full_access)
                 if managed:
                     launcher = claude_chat if wanted == "claude" else kimi_acp
-                    command = [sys.executable, str(Path(launcher.__file__).resolve()), command[0]]
+                    command = [sys.executable, str(Path(launcher.__file__).resolve()), *command]
             except ValueError as exc:
                 raise HTTPException(status_code=422, detail=str(exc)) from exc
         try:
             if bot_request:
                 if bot is None:
-                    bot = await asyncio.to_thread(bot_home.create, payload.bot_name, payload.agent)
+                    bot = await asyncio.to_thread(bot_home.create, payload.bot_name, payload.agent,
+                                                  payload.inherit_skills, payload.inherit_mcp)
                 created = await asyncio.to_thread(bot_home.open_chat, transport, bot, payload.chat_id,
-                                                 payload.name, command, payload.keep_open, in_session)
+                                                 payload.name, command, payload.keep_open, in_session,
+                                                 expected_instance=bot_instance)
             else:
                 created = await asyncio.to_thread(
                     transport.create_session, payload.name, payload.path, command,
-                    payload.create_dir, payload.keep_open, **({"in_session": in_session} if window_anchor else {}))
+                    payload.create_dir, payload.keep_open, **({"in_session": in_session} if window_anchor else {}),
+                    **({"trust_agent": wanted} if payload.trust_workspace else {}))
             panes = await asyncio.to_thread(transport.list_panes)
         except (TmuxError, RuntimeError, OSError, ValueError) as exc:
             message = str(exc)
@@ -7115,13 +7858,13 @@ def create_app(
             task.add_done_callback(lambda done: None if done.cancelled() else done.exception())
         return await asyncio.shield(task)
 
-    transcript_reads: dict[tuple[str, int], asyncio.Task] = {}
+    transcript_reads: dict[tuple[str, int, str], asyncio.Task] = {}
     transcript_read_slots = asyncio.Semaphore(8)
 
-    async def read_pane_transcript(pane_id: str, pane: dict, limit: int, refresh: bool) -> dict:
+    async def read_pane_transcript(pane_id: str, pane: dict, limit: int, refresh: bool, *, target=None) -> dict:
         async def read():
             def load():
-                transport, actual = pane_transport(pane_id)
+                transport, actual = target or pane_transport(pane_id)
                 args = (actual, limit, True) if refresh else (actual, limit)
                 data = transport.transcript(*args, pane=pane)
                 return with_waiting_hint(data, pane if pane.get("host_id") in (None, "localhost") else None)
@@ -7131,7 +7874,7 @@ def create_app(
 
         if refresh:
             return await read()
-        key = (pane_id, limit)
+        key = (pane_id, limit, pane.get("bot_chat", ""))
         task = transcript_reads.get(key)
         if task is None:
             async def shared_read():
@@ -7143,6 +7886,33 @@ def create_app(
             task = transcript_reads[key] = asyncio.create_task(shared_read())
             task.add_done_callback(lambda done: None if done.cancelled() else done.exception())
         return dict(await asyncio.shield(task))
+
+    bot_topics = OrderedDict()
+
+    @app.get("/api/panes/{pane_id}/bot-topic")
+    async def bot_topic(request: Request, pane_id: str):
+        require_auth(request)
+        pane = await asyncio.to_thread(pane_or_404, pane_id)
+        if not pane.get("bot_chat"):
+            raise HTTPException(404, "不是 Bot 分 Chat")
+        key = (pane_id, pane["bot_chat"])
+        previous = bot_topics.get(key)
+        if previous and previous[0] > time.monotonic():
+            return {"title": previous[1]}
+        # Only expanded Bot lists request topics; use the same bounded and
+        # coalesced transcript reader as Chat without another pane sweep.
+        try:
+            tx = await read_pane_transcript(pane_id, pane, 16, False)
+        except (TmuxError, RuntimeError, ValueError, OSError, federation.FederationError) as exc:
+            raise HTTPException(503, "暂时无法读取对话标题") from exc
+        title = bot_home.conversation_title(tx.get("messages") or [])
+        if not title and previous and previous[2] == tx.get("session_id"):
+            title = previous[1]
+        bot_topics[key] = (time.monotonic() + 45, title, tx.get("session_id"))
+        bot_topics.move_to_end(key)
+        if len(bot_topics) > 512:
+            bot_topics.popitem(last=False)
+        return {"title": title}
 
     @app.post("/api/chat/handoff")
     async def handoff(request: Request, payload: HandoffRequest):
@@ -7231,13 +8001,17 @@ def create_app(
         already-read messages.
         """
         require_auth(request)
-        pane = await asyncio.to_thread(pane_or_404, pane_id)
+        transport, actual, pane = await lookup_chat_target(pane_id)
+        if (pane.get("sleep_session") and hasattr(transport, "wake_sleeping")
+                and request.scope.get("tmuxweb.share_wake", True)):
+            wake_for_chat(pane, transport)
         # The background retry state rides the same poll the console already
         # makes.  The field is only attached while a record exists for this
         # pane, so an idle pane's responses stay byte-identical.
         resend_state = resend_manager.status(pane_id)
         is_local = pane.get("host_id") in (None, "localhost")
         wait_seconds = 0.0 if refresh else clamp_long_poll_wait(wait)
+        waited = False      # an answer is a long poll only if this request really was held
         if not refresh and is_local and not cached_session:
             hit = transcript_sig_cache.get(pane_id)
             if hit:
@@ -7256,6 +8030,7 @@ def create_app(
                     if baseline:
                         if wait_seconds > 0:
                             outcome = await wait_for_pane_transcript(pane_id, pane, hit, wait_seconds)
+                            waited = True
                             if outcome in ("waiting_flipped", "timeout"):
                                 return unchanged_stub(pane, hit, hit["signature"], long_poll=True,
                                                       resend=resend_state)
@@ -7264,7 +8039,7 @@ def create_app(
                             return unchanged_stub(pane, hit, sig or hit["signature"],
                                                   resend=resend_state)
         try:
-            data = await read_pane_transcript(pane_id, pane, limit, bool(refresh))
+            data = await read_pane_transcript(pane_id, pane, limit, bool(refresh), target=(transport, actual))
             if cached_session and cached_session != data.get("session_id"):
                 sig = since = ""
             messages = data.get("messages") or []
@@ -7313,7 +8088,9 @@ def create_app(
                               "waiting_since": data.get("waiting_since"), "has_more": data.get("has_more")}
                 if resend_state is not None:
                     stub["resend"] = resend_state
-                if held:
+                # Nothing changed and nothing was held (no file to watch): "long_poll" here
+                # would make the browser ask again at once, in a tight loop.
+                if held and waited:
                     stub["long_poll"] = True
                 return stub
             same_routes = sig.startswith(route_tag) if route_tag else not sig.startswith("relay-")
@@ -7340,7 +8117,7 @@ def create_app(
                         stub.update(unchanged=True, signature=signature)
                         if resend_state is not None:
                             stub["resend"] = resend_state
-                        if held:
+                        if held and waited:
                             stub["long_poll"] = True
                         return stub
                 # anchor not in the current window (rotation, or older than the
@@ -7568,7 +8345,7 @@ def create_app(
         if not configured and provider == "hermes" and not remote:
             configured = agent_models.hermes_route(str(profile_home)) if profile_home else agent_models.hermes_route()
         presets = agent_models.preset_for(provider)
-        groups = []
+        groups, efforts = [], {}
         if provider == "codex":
             if remote:
                 runner, actual = pane_transport(pane_id)
@@ -7576,7 +8353,31 @@ def create_app(
                 if catalog and current_data.get("provider") == "codex":
                     presets = await asyncio.to_thread(catalog, actual)
             else:
-                presets = await asyncio.to_thread(agent_models.codex_catalog, current_data.get("path"))
+                # A session with no turn yet has no rollout to find the catalog by: use the CLI's own.
+                cache = agent_models.codex_cache(current_data.get("path"), profile_home)
+                if cache is not None:
+                    presets = await asyncio.to_thread(agent_models.codex_catalog_file, cache)
+                    efforts = await asyncio.to_thread(agent_models.codex_efforts, cache)
+        current_effort = ""
+        if not remote:
+            # The transcript names the model of the last reply. A switch made since then, the
+            # command line and the CLI's saved default say what the next reply will use.
+            chosen = pane_models.get(resolve_pane_ref(pane_id))
+            # It stands until a reply names a model other than the one seen when it was made.
+            if chosen and chosen["pid"] == str(pane.get("pane_pid")) and current == chosen["seen"]:
+                current, current_effort = chosen["model"], chosen["effort"]
+            if not current or (provider == "codex" and not current_effort):
+                saved = await asyncio.to_thread(agent_models.configured_model, provider, profile_home)
+                if not current:
+                    try:
+                        argv = (await asyncio.to_thread(tmux.restart_info, split_pane_ref(resolve_pane_ref(pane_id))[1],
+                                                        pane=dict(pane, provider=provider))).get("argv")
+                    except (TmuxError, RuntimeError, OSError, ValueError, AttributeError):
+                        argv = None
+                    current = agent_models.launch_model(provider, argv) or saved.get("model", "")
+                current_effort = current_effort or saved.get("effort", "")
+            if provider == "claude" and current and not agent_models.alias_of(provider, current, presets):
+                presets = [current, *presets]
         if provider == "hermes":
             # Hermes 的"可选模型"就是各 provider 的 /v1/models；config 里通常不止一组
             try:
@@ -7594,6 +8395,10 @@ def create_app(
                 "current_provider": configured,
                 "presets": presets,
                 "groups": groups,
+                # the short name the current model answers to, so the list can mark it
+                "current_preset": agent_models.alias_of(provider, current, presets),
+                "current_effort": current_effort,
+                "efforts": efforts,
                 "catalog_source": ("host_cache" if presets else "native") if provider == "codex"
                                   else ("provider" if groups else "aliases" if provider == "claude" else "native"),
                 "native_picker": True,
@@ -7607,24 +8412,68 @@ def create_app(
         pane = await asyncio.to_thread(pane_or_404, pane_id)
         return await apply_pane_model(pane_id, pane, payload)
 
+    # The model each pane was last switched to from here, until its transcript shows a newer reply.
+    pane_models: OrderedDict[str, dict] = OrderedDict()
+
     async def apply_pane_model(pane_id, pane, payload):
         provider = pane_provider(pane)
+        effort = getattr(payload, "effort", "") or ""
         try:
             command = agent_models.switch_command(
                 provider, payload.model,
-                payload.provider if provider == "hermes" else "")
+                payload.provider if provider == "hermes" else "", effort)
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
+        checked = bool(payload.model) and provider in agent_models.SWITCH_APPLIED
+
+        async def screen(transport, actual):
+            try:
+                return await asyncio.to_thread(transport.capture, actual, 60, pane=pane, visible_only=True)
+            except (TmuxError, RuntimeError, OSError, ValueError, TypeError, federation.FederationError):
+                return None
         try:
             transport, actual = pane_transport(pane_id)
+            before = await screen(transport, actual) if checked else None
             submitted = await asyncio.to_thread(transport.send, actual, command, True, pane=pane)
             if submitted is False:
                 raise HTTPException(status_code=409, detail="命令已粘贴，终端尚未确认提交")
         except (TmuxError, RuntimeError, OSError, ValueError) as exc:
             raise HTTPException(status_code=503, detail=str(exc)) from exc
-        invalidate_prompt(resolve_pane_ref(pane_id))
-        return {"status": "sent", "pane": pane_id, "provider": provider, "model": payload.model,
-                "command": command}
+        ref = resolve_pane_ref(pane_id)
+        invalidate_prompt(ref)
+        result = {"status": "sent", "pane": pane_id, "provider": provider, "model": payload.model,
+                  "command": command}
+        # Read the CLI's own answer, so "sent" is not reported as "switched".
+        outcome, confirmed = None, False
+        for _ in range(agent_models.SWITCH_READS if before is not None else 0):
+            await asyncio.sleep(agent_models.SWITCH_POLL)
+            after = await screen(transport, actual)
+            outcome = agent_models.switch_outcome(provider, before, after) if after is not None else None
+            if outcome:
+                break
+            if not confirmed and agent_models.asks_to_confirm(provider, after):
+                # The person already chose this model in the menu; answer the CLI's "are you sure".
+                confirmed = True
+                try:
+                    await asyncio.to_thread(transport.send_key, actual, "Enter", pane=pane)
+                except (TmuxError, RuntimeError, OSError, ValueError, federation.FederationError):
+                    break
+        if outcome and outcome[0] == "refused":
+            raise HTTPException(status_code=409, detail=f"{provider} 没有切换：{outcome[1]}")
+        if outcome:
+            # Claude Code also writes the choice to its settings as the default for new sessions.
+            result.update(status="applied", reply=outcome[1], effort=outcome[2] or effort,
+                          saved_default="saved as your default" in outcome[1])
+            try:
+                seen = (await read_pane_transcript(pane_id, pane, 1, False) or {}).get("model") or ""
+            except (HTTPException, TmuxError, RuntimeError, OSError, ValueError, federation.FederationError):
+                seen = ""
+            pane_models[ref] = {"pid": str(pane.get("pane_pid")), "model": payload.model,
+                                "effort": outcome[2] or effort, "seen": seen}
+            pane_models.move_to_end(ref)
+            while len(pane_models) > 512:
+                pane_models.popitem(last=False)
+        return result
 
     @app.post("/api/panes/{pane_id}/interrupt")
     async def interrupt_pane(request: Request, pane_id: str):
@@ -8076,6 +8925,16 @@ def create_app(
         transport, actual_pane_id = pane_transport(item.pane)
         if item.mode == "steer":
             provider = pane.get("provider") or pane.get("command") or ""
+            if provider == "kimi" and item.submit and not (transport is tmux and kimi_acp.available(pane.get("pane_pid"))):
+                # Kimi steers without stopping the turn: Ctrl+S sends what is in its input box
+                # into the running turn. When the turn has just ended Ctrl+S does nothing and
+                # the text stays in the box, so the Enter that follows submits it normally.
+                await asyncio.to_thread(transport.send, actual_pane_id, item.text, False, pane=pane)
+                await asyncio.sleep(0.3)
+                await asyncio.to_thread(transport.send_key, actual_pane_id, "C-s", pane)
+                await asyncio.sleep(0.6)
+                await asyncio.to_thread(transport.send_key, actual_pane_id, "Enter", pane)
+                return True
             await asyncio.to_thread(transport.send_key, actual_pane_id,
                                     interrupt_key(provider), pane)
             await asyncio.sleep(0.5)
@@ -8127,7 +8986,36 @@ def create_app(
     async def list_queue(request: Request, pane_id: str):
         require_auth(request)
         items = await asyncio.to_thread(queue_store.list, resolve_pane_ref(pane_id))
-        return {"pane": pane_id, "items": [item.as_dict() for item in items]}
+        answer = {"pane": pane_id, "items": [item.as_dict() for item in items]}
+        native = await kimi_native_queue(pane_id)
+        if native:
+            answer["native"] = native
+        return answer
+
+    async def kimi_native_queue(pane_id: str):
+        """Messages waiting in Kimi's own queue (typed while it was busy), read off its screen."""
+        try:
+            pane = await asyncio.to_thread(pane_or_404, pane_id)
+            if (pane.get("provider") or pane.get("command") or "") != "kimi":
+                return None
+            transport, actual = pane_transport(pane_id)
+            screen = await asyncio.to_thread(transport.capture, actual, 0, pane, True)
+        except (HTTPException, TmuxError, RuntimeError, ValueError, OSError):
+            return None
+        from providers import kimi_screen
+        return kimi_screen.native_queue(screen or "")
+
+    @app.post("/api/panes/{pane_id}/queue/native/steer")
+    async def steer_native_queue(request: Request, pane_id: str):
+        """Kimi's Ctrl+S: send what waits in its own queue into the running turn, without stopping it."""
+        require_auth(request)
+        native = await kimi_native_queue(pane_id)
+        if not native or not native["steer"]:
+            raise HTTPException(status_code=409, detail="Kimi 现在没有可以立刻送出的排队消息")
+        pane = await asyncio.to_thread(pane_or_404, pane_id)
+        transport, actual = pane_transport(pane_id)
+        await asyncio.to_thread(transport.send_key, actual, "C-s", pane)
+        return {"sent": len(native["items"])}
 
     @app.post("/api/panes/{pane_id}/queue")
     async def add_to_queue(request: Request, pane_id: str, payload: QueueAddRequest):
@@ -8279,6 +9167,119 @@ def create_app(
         except (TmuxError, RuntimeError, OSError) as exc:
             raise HTTPException(status_code=503, detail=str(exc)) from exc
         return result
+
+    hibernation_checks = {}
+    hibernation_slots = asyncio.Semaphore(2)
+
+    def inspect_hibernation(ref, actual):
+        pane = pane_or_404(ref)
+        provider = pane_provider(pane)
+        now = time.time()
+        recent = home.last_visit(ref)
+        queued = any(item.state in ("pending", "sending") for item in queue_store.list(ref))
+        delegated = calls_store.unsettled_for(ref)
+        waiting = True if inbox_store.has_open_request(ref) else None
+        session = completed = attached = draft = children = None
+        spec = providers.get(provider)
+        if spec:
+            try:
+                sample = tmux._run("display-message", "-p", "-t", actual,
+                                   "#{pane_pid} #{session_attached}", timeout=2).strip().split()
+                same_pid = len(sample) == 2 and sample[0] == str(pane.get("pane_pid"))
+                if same_pid and sample[1].isdigit():
+                    attached = bool(int(sample[1]))
+                data = tmux.transcript(actual, 2, refresh=True, pane=pane)
+                info = tmux.restart_info(actual, pane=dict(pane, provider=provider))
+                screen = tmux.capture(actual, 120, pane=pane)
+                styled, live, table = "", None, None
+                if provider in ("claude", "codex"):
+                    # Their start arguments do not follow "/clear", "/new" or "/resume",
+                    # so the conversation is taken from what the live process reports.
+                    table = local_process_table(ttl=0)
+                    agent_pid = hibernation.agent_process(pane.get("pane_pid"), provider, table)
+                    bound = bot_home.binding(pane)
+                    harness_home = bot_home.directory(bound[0]["id"]) if bound else Path.home()
+                    if hasattr(tmux, "capture_ansi"):
+                        styled = tmux.capture_ansi(actual, pane=pane, visible_only=True)
+                    if provider == "claude":
+                        registry = hibernation.claude_registry(harness_home, agent_pid)
+                        if registry:
+                            live = registry["status"]
+                            info = dict(info, live_session=registry["session"])
+                            if data.get("session_id") != registry["session"]:
+                                data = tmux.transcript(actual, 2, pane=dict(pane, sleep_owner=provider,
+                                                                            sleep_session=registry["session"]))
+                    elif agent_pid:
+                        live = hibernation.codex_children(agent_pid, table, harness_home, styled)
+                        named = info.get("session_id")
+                        newest = providers.get("codex").resolve_session_file(
+                            harness_home, str(bound[1]) if bound else pane.get("path", ""), "")
+                        alone = not any(other.get("id") != pane.get("id") and other.get("path") == pane.get("path")
+                                        and other.get("provider") == "codex" for other in tmux.list_panes())
+                        if (data.get("path") and newest and Path(newest) == Path(data["path"]) and alone
+                                and named in (None, "", data.get("session_id"))
+                                and hibernation.reply_on_screen(data.get("messages") or [], screen)):
+                            info = dict(info, live_session=data.get("session_id"))
+                draft = hibernation.visible_draft(provider, screen, styled)
+                session = hibernation.live_session(provider, info, data, pane, screen)
+                if not session and provider == "kimi" and not info.get("session_id") and pane.get("sleep_owner"):
+                    session = hibernation.live_session(provider, info, data, pane, tmux._run("capture-pane", "-pJ", "-t", actual, "-S", "-5000", timeout=3))
+                notices = tmux.needs_input_many([dict(_pane_needs_input_descriptor(pane), provider=provider)])
+                notice = notices.get(actual, {})
+                if (notice.get("waiting") or notice.get("notices") or
+                        native_interaction(dict(pane, provider=provider), screen, [], inspect_screen=True)
+                        or terminal_selection.possible(screen)):
+                    waiting = True
+                elif waiting is None and (actual in notices or (provider in ("kimi", "claude", "codex") and draft is False)):
+                    # The empty composer is on screen: a dialog would have taken its place.
+                    waiting = False
+                if session and same_pid:
+                    children = hibernation.child_evidence(provider, data, session, pane["pane_pid"],
+                                                          table or local_process_table(ttl=0), live=live)
+                    if provider == "hermes":
+                        messages = data.get("messages") or []
+                        if (not pane.get("bot_chat") and messages and messages[-1].get("turn_final")
+                                and harness_maintenance.hermes_finished(session)):
+                            completed = messages[-1].get("timestamp")
+                    else:
+                        completed = hibernation.last_clean_completion(provider, data.get("path"))
+                if tmux.pane_pid(actual) != str(pane.get("pane_pid")):
+                    session = completed = attached = None
+            except (OSError, TmuxError, RuntimeError, ValueError, subprocess.SubprocessError):
+                session = completed = None
+        # Direct native clients do not export a complete draft / live-subagent census.
+        # Missing owner telemetry must remain distinguishable from an empty roster.
+        result = hibernation.assess(provider, now=now, completed=completed,
+            last_activity=pane.get("activity"), last_visit=recent, waiting=waiting,
+            queued=queued, delegated=delegated, session=session, attached=attached,
+            foreground=chat_attention.active(ref), children=children, draft=draft)
+        return result, pane, session
+
+    @app.get("/api/panes/{pane_id}/hibernation")
+    async def hibernation_assessment(request: Request, pane_id: str):
+        require_auth(request)
+        ref = resolve_pane_ref(pane_id)
+        try:
+            host, actual = split_pane_ref(ref)
+        except ValueError as exc:
+            raise HTTPException(404, "无效的窗格") from exc
+        if host != "localhost":
+            raise HTTPException(422, "请在窗格所属服务器检查休眠条件")
+
+        async def run_check():
+            try:
+                async with hibernation_slots:
+                    return (await asyncio.to_thread(inspect_hibernation, ref, actual))[0]
+            finally:
+                hibernation_checks.pop(actual, None)
+
+        task = hibernation_checks.get(actual)
+        if task is None:
+            if len(hibernation_checks) >= 64:
+                raise HTTPException(429, "休眠检查繁忙，请稍后重试")
+            task = hibernation_checks[actual] = asyncio.create_task(run_check())
+            task.add_done_callback(lambda done: None if done.cancelled() else done.exception())
+        return await asyncio.shield(task)
 
     @app.post("/api/panes/{pane_id}/git/checkpoint")
     async def create_git_checkpoint(request: Request, pane_id: str,
@@ -8574,7 +9575,7 @@ def create_app(
         async def read():
             try:
                 async with tail_slots:
-                    transport, actual, pane = await file_target(pane_id)
+                    transport, actual, pane = await lookup_chat_target(pane_id)
                     return await asyncio.to_thread(read_chat_tail, pane_id, pane, transport, actual, lines, color)
             except (TmuxError, RuntimeError, OSError, ValueError) as exc:
                 raise HTTPException(status_code=503, detail=str(exc)) from exc
@@ -9675,7 +10676,7 @@ def create_app(
         """Nail a pane to the top of 最近 (or let it go again)."""
         require_auth(request)
         try:
-            split_pane_ref(payload.pane)
+            chat_ref(payload.pane) or split_pane_ref(payload.pane)
         except ValueError as exc:
             raise HTTPException(status_code=422, detail="invalid pane reference") from exc
         if payload.pinned:
@@ -9706,7 +10707,7 @@ def create_app(
         """Remember that a pane was opened (called by the console on selection)."""
         require_auth(request)
         try:
-            split_pane_ref(payload.pane)
+            chat_ref(payload.pane) or split_pane_ref(payload.pane)
         except ValueError as exc:
             raise HTTPException(status_code=422, detail="invalid pane reference") from exc
         await asyncio.to_thread(home.touch_recent, payload.pane)
@@ -10124,6 +11125,15 @@ def create_app(
             raise HTTPException(status_code=404, detail="card not found")
         return {"id": card_id, "removed": True}
 
+    @app.get("/api/panes/{pane_id}/relay-history")
+    async def relay_history(request: Request, pane_id: str, session: str, first: float = 0,
+                            has_more: bool = False, revision: str = ""):
+        require_auth(request)
+        if not session or len(session)>1024:
+            raise HTTPException(422, "无效的对话")
+        return await asyncio.to_thread(calls_store.sender_history, resolve_pane_ref(pane_id),
+                                       session, first, has_more, revision)
+
     @app.get("/api/panes/status")
     async def pane_states(request: Request, sender: str = ""):
         require_auth(request)
@@ -10131,9 +11141,12 @@ def create_app(
         # it holds anything, and only a cold cache waits, briefly.
         states = await asyncio.to_thread(pane_states_cached, 0.5, 30.0, True)
         receipts = await asyncio.to_thread(calls_store.outbound, resolve_pane_ref(sender)) if sender else []
-        return {"observed_at": pane_state_cache["at"], "outbound": receipts, "panes": [{key: item.get(key) for key in ("id", "provider", "status", "status_source",
-                                                          "needs_input", "prompt", "native_probe", "title", "completion_id", "finished_at")}
-                          for item in states]}
+        return {"observed_at": pane_state_cache["at"], "outbound": receipts, "panes": status_rows(states)}
+
+    def status_rows(states):
+        return [{key: item.get(key) for key in ("id", "provider", "status", "status_source", "needs_input", "prompt",
+                                                "native_probe", "title", "completion_id", "finished_at")}
+                for item in states]
 
     # Needs-you inbox (borrow item 7, Open WebUI routers/notifications.py):
     # history of every lighting, newest first, id-cursor pages of 20.
@@ -10292,11 +11305,17 @@ def create_app(
         return HTTPException(503, "child relay unavailable")
 
     async def perform_relay_message(payload: RelayMessageRequest, *, retry=True):
+        chat_loop()
         transport, actual, pane, host = await asyncio.to_thread(relay_target, payload.target)
         target = pane["id"]
-        parent = await asyncio.to_thread(relay_ref, payload.caller) if payload.caller else ""
+        parent = ""
+        if payload.require_caller or payload.caller:
+            resolve = mcp_caller_ref if payload.require_caller else relay_ref
+            parent = await asyncio.to_thread(resolve, payload.caller)
         if payload.agent_only and not (pane.get("provider") or transcript_reader.provider_for_command(pane.get("command"))):
             raise HTTPException(409, "目标已不是 agent 会话，请重新选择")
+        if chat_ref(target) and (payload.delegate or payload.return_result or not payload.submit):
+            raise HTTPException(422, "dsh 对话只支持直接发送；需要它的回复时请用 ask_agent")
         if payload.delegate and (not parent or parent == target or not payload.submit or len(payload.text) > 20000):
             raise HTTPException(422, "委派需要发送方、不同的接收方和可提交的任务")
         text = payload.text
@@ -10341,6 +11360,7 @@ def create_app(
 
     async def perform_relay_ask(payload: RelayAskRequest) -> dict:
         """Ask a pane and wait for the answer: used by the HTTP route and the MCP endpoint."""
+        chat_loop()
         transport, pane_id, pane, host_name = await asyncio.to_thread(relay_target, payload.target)
         provider = pane.get("provider") or transcript_reader.provider_for_command(pane.get("command"))
         target = pane["id"]
@@ -10349,11 +11369,35 @@ def create_app(
             raise HTTPException(status_code=409, detail="another relay request is already waiting on this pane")
         started = time.monotonic()
         parent = payload.caller or ""
-        if parent:
+        if payload.require_caller:
+            parent = await asyncio.to_thread(mcp_caller_ref, parent)
+        elif parent:
             try:
                 parent = await asyncio.to_thread(relay_ref, parent)
             except HTTPException:
                 pass  # Preserve a historical caller label even if its pane is gone.
+        if chat_ref(target):
+            # No screen to watch for a marker: the harness itself says when the turn ends.
+            origin = f" · {payload.source}" if payload.source else ""
+            call = calls_store.start(parent, target, payload.question, payload.source, timeout=payload.timeout)
+            async with lock:
+                calls_store.progress(call.id, "submitted")
+                try:
+                    reply = await manager.loaded["dsh"].ask(
+                        pane_id, f"[TMUXWEB_RELAY{origin}]\n{payload.question.strip()}", payload.timeout)
+                except TimeoutError as exc:
+                    calls_store.finish(call.id, status="timeout", error=str(exc))
+                    raise RelayTimeoutError(str(exc), "") from exc
+                except HTTPException as exc:
+                    calls_store.finish(call.id, status="error", error=str(exc.detail))
+                    raise
+            elapsed = round(time.monotonic() - started, 2)
+            calls_store.finish(call.id, reply=reply, status="ok")
+            relay_log.appendleft({"at": time.time(), "target": payload.target, "source": payload.source,
+                                  "status": "ok", "question": payload.question[:400],
+                                  "reply": reply[:400], "elapsed": elapsed})
+            return {"reply": reply, "pane": target, "elapsed": elapsed, "target": payload.target,
+                    "host": host_name, "provider": provider, "call": call.id}
         token = secrets.token_hex(12)
         envelope = relay.build_prompt(payload.question.strip(), token, payload.source)
         call = calls_store.start(parent, target, payload.question, payload.source, timeout=payload.timeout,
@@ -10528,6 +11572,9 @@ def create_app(
         if not hmac.compare_digest(token, expected_token()):
             await websocket.close(code=4401)
             return
+        await stream_pane_frames(websocket, pane_id)
+
+    async def stream_pane_frames(websocket, pane_id):
         try:
             pane = await asyncio.to_thread(pane_or_404, pane_id)
             transport, actual_pane_id = pane_transport(pane_id)
@@ -10717,6 +11764,95 @@ def create_app(
 
     app.router.add_event_handler("shutdown", stop_public_tunnel)
 
+    async def auto_sleep_loop():
+        cursor = host_index = 0
+        next_remote_scan = 0.0
+        remote_candidates = {}
+        while True:
+            await asyncio.sleep(60)
+            try:
+                await asyncio.to_thread(chat_attention.save)
+                # No decision is eligible during the attention lease after a restart.
+                if chat_attention.clock() - chat_attention.start < hibernation.IDLE_SECONDS:
+                    continue
+                try:
+                    panes = await asyncio.to_thread(tmux.list_panes)
+                except TmuxError:
+                    panes = []
+                # Reuse the host directory's most recent listing; offline SSH hosts
+                # never consume an assessment slot or cause a background reconnect.
+                snapshot = hosts_snapshot.get("value") or {}
+                if time.time() - hosts_snapshot.get("at", 0) < 180:
+                    for host in snapshot.get("hosts", []):
+                        if host.get("id") != "localhost" and host.get("status") == "online" and not fed_node(host["id"]):
+                            panes.extend(p for p in host.get("panes", []) if p.get("sleep_controller") == host["id"])
+                if time.monotonic() >= next_remote_scan:
+                    next_remote_scan = time.monotonic() + 900
+                    hosts = [h for h in await asyncio.to_thread(remote_hosts.list_hosts)
+                             if h.get("transport", "ssh") == "ssh"]
+                    if hosts:
+                        host = hosts[host_index % len(hosts)]
+                        host_index += 1
+                        def discover():
+                            saved = remote_hosts.get_host(host["id"], include_credential=True)
+                            if not saved.get("host_key"):
+                                return []
+                            return [p for p in runner_for(saved).list_panes()
+                                    if p.get("sleep_controller") == host["id"] and not p.get("sleep_session")]
+                        remote_candidates.pop(host["id"], None)
+                        try:
+                            remote_candidates[host["id"]] = await asyncio.to_thread(discover)
+                        except (RuntimeError, OSError, KeyError):
+                            LOGGER.debug("sleep discovery unavailable on %s", host["id"])
+                known = {p["id"] for p in panes}
+                for rows in remote_candidates.values():
+                    panes.extend(p for p in rows if p["id"] not in known)
+                eligible_age = time.time() - hibernation.IDLE_SECONDS
+                candidates = [p for p in panes if p.get("sleep_owner") and not p.get("sleep_session")
+                              and 0 < p.get("activity", 0) <= eligible_age]
+                if not candidates:
+                    continue
+                index = cursor % len(candidates)
+                cursor = index + 1
+                pane = candidates[index]
+                ref = pane["id"]
+                if chat_attention.active(ref) is not False or ref in restarting_panes:
+                    continue
+                async with hibernation_slots:
+                    await asyncio.to_thread(try_auto_sleep, pane)
+            except Exception:
+                LOGGER.exception("automatic hibernation check failed")
+
+    def try_auto_sleep(pane):
+        ref = pane["id"]
+        if pane.get("host_id") not in (None, "localhost"):
+            if ((home.last_visit(ref) or 0) > time.time() - hibernation.IDLE_SECONDS or chat_attention.active(ref) is not False
+                    or inbox_store.has_open_request(ref) or calls_store.unsettled_for(ref)
+                    or any(item.state in ("pending", "sending") for item in queue_store.list(ref))):
+                return
+            transport, _ = pane_transport(ref)
+            if not hasattr(transport, "park_idle"):
+                return
+            result = transport.park_idle(pane)
+            if result.get("phase") == "parking" and chat_attention.active(ref) is not False:
+                transport.wake_sleeping(dict(pane, sleep_session=result["session"]))
+            return
+        owner = sleep_owner.exchange(pane, "status")
+        if owner.get("phase") != "awake" or owner.get("provider") != pane.get("sleep_owner"):
+            return
+        verdict, current, session = inspect_hibernation(ref, ref)
+        if (not verdict["eligible"] or str(current.get("pane_pid")) != str(pane["pane_pid"])
+                or verdict["provider"] != owner["provider"] or chat_attention.active(ref) is not False
+                or inbox_store.has_open_request(ref) or calls_store.unsettled_for(ref)
+                or any(item.state in ("pending", "sending") for item in queue_store.list(ref))):
+            return
+        reply = sleep_owner.exchange(current, "park", session=session, child=owner["child"],
+                                     activity=current.get("activity"))
+        if reply.get("phase") == "parking":
+            LOGGER.info("parking idle %s pane %s", owner["provider"], ref)
+            if chat_attention.active(ref) is not False:
+                sleep_owner.exchange(current, "wake", session=session)
+
     async def start_queue_worker():
         """重启时先把手里的 sending 放回 pending（那次发送没送达），再开循环。"""
         try:
@@ -10725,12 +11861,21 @@ def create_app(
                 LOGGER.info("queue: %d 条上次没送达的消息回到待发", moved)
         except Exception:                              # noqa: BLE001
             LOGGER.exception("queue: reset_inflight failed")
+        if hibernation.enabled():
+            app.state.sleep_worker = asyncio.create_task(auto_sleep_loop())
         app.state.queue_worker = asyncio.create_task(queue_worker_loop())
         app.state.receipt_worker = asyncio.create_task(receipt_worker())
         app.state.scoped_receipt_worker = asyncio.create_task(scoped_receipt_worker())
         app.state.task_return_worker = asyncio.create_task(task_return_worker())
 
     async def stop_queue_worker():
+        if sleep_wakes:
+            await asyncio.gather(*tuple(sleep_wakes.values()), return_exceptions=True)
+        sleeper = getattr(app.state, "sleep_worker", None)
+        if sleeper:
+            sleeper.cancel()
+            await asyncio.gather(sleeper, return_exceptions=True)
+        await asyncio.to_thread(chat_attention.save, force=True)
         scoped_worker = getattr(app.state, "scoped_receipt_worker", None)
         if scoped_worker:
             scoped_worker.cancel()

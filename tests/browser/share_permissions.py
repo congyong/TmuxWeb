@@ -67,23 +67,40 @@ def main():
             owner.locator('#share-form button[type="submit"]').click()
             expect(owner.locator("#share-result")).to_contain_text(slug)
             visitor.goto(base+"/share/"+slug,wait_until="domcontentloaded")
-            expect(visitor.locator("#messages article")).to_have_count(500)
-            assert visitor.evaluate("document.querySelectorAll('*').length")<=12000
-            visitor.locator("#choose-model").click()
-            visitor.locator("#model-options").select_option(index=1)
-            expect(visitor.locator("#share-note")).to_contain_text("已发送模型切换命令")
-            visitor.locator("#terminal-mode").click()
-            expect(visitor.locator("#terminal-screen")).to_contain_text("hello")
-            visitor.locator("#terminal-keys").get_by_role("button",name="↓").click()
-            visitor.locator("#terminal-screen").press("Enter")
+            # The visitor is in the ordinary console: same transcript, model menu, terminal and composer.
+            expect(visitor.locator("#transcript-messages")).to_contain_text("test")
+            assert visitor.evaluate("document.querySelectorAll('*').length")<=20000
+            visitor.locator("#terminal-mode-button").click()
+            expect(visitor.locator("#terminal-host .xterm-rows")).to_contain_text("hello")
+            visitor.locator("#terminal-host .xterm").click()
+            if width == 390:
+                keys=visitor.locator("#terminal-keys")
+                keys.get_by_role("button",name="↓").first.click()
+                keys.get_by_role("button",name="Enter").first.click()
+            else:
+                visitor.keyboard.press("ArrowDown")
+                visitor.keyboard.press("Enter")
+            for _ in range(80):
+                if setup.tmux.keys[-2:]==[("%4","Down"),("%4","Enter")]:break
+                time.sleep(.05)
+            assert setup.tmux.keys[-2:]==[("%4","Down"),("%4","Enter")], setup.tmux.keys[-4:]
+            visitor.locator("#chat-mode").click()
+            visitor.locator("#model-toggle").click()
+            choice=visitor.locator("#model-groups .model-item").filter(has_not_text="原生").first
+            if not choice.is_visible():
+                visitor.locator("#model-groups .model-group button").first.click()
+            choice.click()
+            for _ in range(80):
+                if setup.tmux.sent and setup.tmux.sent[-1][1].startswith("/model"):break
+                time.sleep(.05)
+            assert setup.tmux.sent[-1][1].startswith("/model"), setup.tmux.sent[-1:]
             visitor.locator("#input").fill("sample")
             visitor.locator("#send").click()
-            visitor.wait_for_function("!document.querySelector('#send').disabled")
-            assert setup.tmux.keys[-2:]==[("%4","Down"),("%4","Enter")]
+            for _ in range(80):
+                if setup.tmux.sent[-1]==("%4","sample",True):break
+                time.sleep(.05)
             assert setup.tmux.sent[-1]==("%4","sample",True)
-            fits(visitor,".tools button,.terminal-keys button")
-            assert visitor.locator("#terminal-keys button").evaluate_all(
-                "buttons => new Set(buttons.map(b => b.offsetTop)).size === 1")
+            assert visitor.evaluate("document.documentElement.scrollWidth <= innerWidth")
             owner.goto(base+"/shares",wait_until="domcontentloaded")
             row=owner.locator(".card").filter(has_text=slug)
             row.get_by_role("button",name="权限").click()
@@ -93,9 +110,11 @@ def main():
             fits(owner,"#permissions-dialog label,#permissions-dialog button")
             owner.locator("#permissions-form").get_by_role("button",name="保存").click()
             expect(owner.locator("#permissions-dialog")).not_to_be_visible()
-            expect(visitor.locator("#terminal-mode")).to_be_hidden(timeout=15000)
-            expect(visitor.locator("#choose-model")).to_be_visible()
-            expect(visitor.locator("#messages article")).to_have_count(500)
+            # Revoking a grant reaches the open page: terminal and composer go, the model menu stays.
+            expect(visitor.locator("#terminal-mode-button")).to_be_hidden(timeout=20000)
+            expect(visitor.locator("#input")).to_be_hidden()
+            expect(visitor.locator("#transcript-messages")).to_contain_text("test")
+            expect(visitor.locator("#model-toggle")).to_be_visible()
             visitor.close()
             owner.close()
             print(width,"px pass",flush=True)

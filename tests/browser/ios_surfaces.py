@@ -38,6 +38,7 @@ def main():
                     page = browser.new_page(viewport={"width":width,"height":844}, has_touch=width == 390,
                                             service_workers="block", reduced_motion="reduce")
 
+                    page.add_init_script("localStorage.setItem('tmux-theme', 'warm')")
                     page.route("**/*", route)
                     page.route_web_socket("**/*", lambda ws: None)
                     page.goto("http://tmuxweb.test" + path + ("?pane=%254" if screen in ("index","term","preview") else ""), wait_until="domcontentloaded")

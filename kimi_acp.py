@@ -128,9 +128,9 @@ class Owner:
         return {"status":"resolved"}
 
 
-async def run(binary):
+async def run(binary, *launch_args):
     pane, pid, path, listener = listener_paths("kimi")
-    child = await asyncio.create_subprocess_exec(binary,"acp",stdin=asyncio.subprocess.PIPE,
+    child = await asyncio.create_subprocess_exec(binary, *launch_args,"acp",stdin=asyncio.subprocess.PIPE,
                                                  stdout=asyncio.subprocess.PIPE,limit=MAX_FRAME,
                                                  env=dict(os.environ,KIMI_CODE_NO_AUTO_UPDATE="1"))
     owner = Owner()
@@ -232,7 +232,16 @@ async def run(binary):
         if init.get("protocolVersion") != 1:
             raise ValueError("不支持此 ACP 版本")
         session = await asyncio.wait_for(call("session/new",{"cwd":os.getcwd(),"mcpServers":[]}),45)
-        owner.session = string(session["sessionId"],160)
+        session_id = string(session["sessionId"],160)
+        if "--auto" in launch_args:
+            # ACP creates its own session after the executable starts. Negotiate
+            # the engine's permission mode before exposing it to the web client.
+            modes = session.get("modes") or {}
+            if modes.get("currentModeId") != "auto":
+                if not any(m.get("id") == "auto" for m in modes.get("availableModes", [])):
+                    raise ValueError("此 Kimi ACP 版本未提供自动模式，请选择终端界面")
+                await asyncio.wait_for(call("session/set_mode", {"sessionId":session_id, "modeId":"auto"}), 15)
+        owner.session = session_id
         print("Kimi Chat 已连接。可在 Chat 或此处输入消息，/exit 退出。",flush=True)
         loop = asyncio.get_running_loop()
         lines = asyncio.Queue()
@@ -288,4 +297,4 @@ async def run(binary):
 
 
 if __name__ == "__main__":
-    asyncio.run(run(sys.argv[1]))
+    asyncio.run(run(*sys.argv[1:]))

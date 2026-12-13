@@ -102,7 +102,8 @@
   // ---------------------------------------------------------------- lookups
   function paneById(id) {
     for (const host of state.hosts) {
-      for (const pane of host.panes || []) {
+      // native harness chats are listed beside the panes on pages that do not merge them
+      for (const pane of [...(host.panes || []), ...(host.chat_sessions || [])]) {
         if (pane.id === id) return {pane, host};
       }
     }
@@ -127,6 +128,8 @@
     const found = paneById(id);
     if (!found) return null;
     const {pane, host} = found;
+    // a harness chat has no window; its own title is what tells it apart
+    if (pane.provider === 'dsh') return `${pane.title || pane.id} · dsh`;
     const win = `${pane.session}${pane.window_name ? ': ' + pane.window_name : ''}`;
     return `${host.name || host.id} · ${win}`;
   }
@@ -169,7 +172,7 @@
     }
     state.block.hidden = false;
     const signature = rows.map(row =>
-      `${row.pane}|${row.pinned ? 'p' : ''}|${row.label || ''}|${row.title || ''}|${row.favorite ? 'f' : ''}`).join(',');
+      `${row.pane}|${row.pinned ? 'p' : ''}|${row.label || ''}|${row.title || ''}|${row.favorite ? 'f' : ''}|${row.label || row.title ? '' : labelFor(row.pane) || ''}`).join(',');
     // 结构没变时只刷新高亮和圆点：重建会把编辑中的输入框冲掉，也会让双击的第二下打空
     if (signature === state.signature && state.list.children.length && !state.renaming) {
       refreshLiveBits();
@@ -264,6 +267,7 @@
   async function load() {
     state.renaming = null;
     lastAt = Date.now();
+    const started = lastAt;
     try {
       const [recent, favorites] = await Promise.all([
         api('/api/home/recent?limit=12'),
@@ -280,6 +284,8 @@
       }));
       state.favorites = new Set((favorites.favorites || []).map(item =>
         typeof item === 'string' ? item : item.pane).filter(Boolean));
+      // A chat opened while this list was on its way is not in it yet: keep it on top.
+      for (const visit of visits) if (visit.at >= started) placeVisit(visit.pane, visit.stamp);
       render();
     } catch {
       render();
@@ -287,10 +293,9 @@
   }
 
   // 记一次访问：服务端留档，本地把这条顶到普通"最近"的第一位（钉住的只更新时间）
-  async function noteVisit(pane) {
-    if (!pane) return;
+  const visits = [];
+  function placeVisit(pane, stamp) {
     const existing = state.entries.find(entry => entry.pane === pane);
-    const stamp = Math.round(Date.now() / 1000);
     if (existing && existing.pinned) {
       existing.visited_at = stamp;
     } else {
@@ -300,6 +305,13 @@
         ...state.entries.filter(entry => !entry.pinned && entry.pane !== pane),
       ].slice(0, 24);
     }
+  }
+  async function noteVisit(pane) {
+    if (!pane) return;
+    const stamp = Math.round(Date.now() / 1000);
+    visits.push({pane, stamp, at: Date.now()});
+    if (visits.length > 8) visits.shift();
+    placeVisit(pane, stamp);
     render();
     try {
       await fetch('/api/home/recent', {
@@ -590,6 +602,7 @@
     nameFor,
     customLabel,
     refresh: load,
+    recentIds: () => [...state.entries].sort((a,b) => b.visited_at - a.visited_at).map(entry => entry.pane),
     touch: noteVisit,
     setFavorites(list) {
       state.favorites = new Set((list || []).map(item =>

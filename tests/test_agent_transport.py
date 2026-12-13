@@ -563,6 +563,46 @@ class SidebarSearchTransportTests(unittest.TestCase):
             self.assertEqual(store.get_host(host["id"])["transport"], "ssh")
 
 
+class ChatReadTimeoutTests(unittest.TestCase):
+    def test_timeout_retries_chat_reads_over_pinned_ssh_then_rechecks_ws(self):
+        host = {"id":"a"*16, "host_key":"pinned"}
+        registry = agent_transport.AgentRegistry()
+        transport = agent_transport.AgentTransport(host, registry)
+        reader = transport.chat_reader()
+        ok = subprocess.CompletedProcess([], 0, stdout=b"ok", stderr=b"")
+        timeout = agent_transport.AgentReplyTimeout("did not answer")
+        with mock.patch.object(registry, "call", side_effect=timeout) as ws, mock.patch.object(SSHRunner, "run", return_value=ok) as ssh:
+            self.assertIs(reader.run("read one"), ok)
+            self.assertIs(transport.chat_reader().run("read two"), ok)
+            self.assertEqual(ws.call_count, 1)
+            with self.assertRaises(agent_transport.AgentReplyTimeout):
+                transport.run("ordinary operation")
+            self.assertEqual(ssh.call_count, 2)
+            registry.chat_ssh_until(host["id"], set_until=0)
+            ws.side_effect = None
+            ws.return_value = {"ok":True, "results":[_ok(b"via ws")]}
+            self.assertEqual(reader.run("read three").stdout, b"via ws")
+            self.assertEqual(ssh.call_count, 2)
+        for config in (dict(host, host_key=""), dict(host, jump_chain=[{"host_key":""}])):
+            runner = agent_transport.AgentTransport(config, registry)
+            self.assertIs(runner.chat_reader(), runner)
+
+    def test_chat_metadata_requires_exact_id_without_listing_the_host(self):
+        host_id = "a"*16
+        runner = SSHRunner({"id":host_id})
+        line = remote_hosts.FIELD_SEPARATOR.join(["%38","s:0.0","s","0","w","0","kimi","t","/tmp","1","80","24"])
+        ok = subprocess.CompletedProcess([], 0, stdout=line.encode(), stderr=b"")
+        with mock.patch.object(runner, "run", return_value=ok) as run:
+            self.assertEqual(runner.chat_pane("%38")["provider"], "kimi")
+            self.assertIn("display-message -p -t %38", run.call_args.args[0])
+            self.assertNotIn("ps -A", run.call_args.args[0])
+            with self.assertRaises(KeyError):
+                runner.chat_pane("%1")
+            with self.assertRaises(ValueError):
+                runner.chat_pane("bad")
+            self.assertEqual(run.call_count, 2)
+
+
 class AgentTransportTests(unittest.TestCase, _UvicornServer):
     """End to end against the real app, served on a real socket."""
 
@@ -1508,6 +1548,40 @@ class AgentCaptureEndpointTests(unittest.TestCase, _UvicornServer):
         agent.start()
         self._agents.append(agent)
         return agent
+
+    def test_chat_transcript_and_preview_share_live_lookup_and_recover_from_ws_timeout(self):
+        import httpx
+        self.store.update_host(self.host_id, host_key="pinned")
+        base = "/api/panes/" + self.host_id + "~%2538"
+        line = remote_hosts.FIELD_SEPARATOR.join(["%38","s:0.0","s","0","w","0","kimi","t","/tmp","1","80","24"])
+        probes = []
+
+        def ssh(runner, command, **kwargs):
+            if "display-message -p -t %38" in command:
+                probes.append(command)
+                time.sleep(0.1)
+                output = line
+            elif "capture-pane" in command:
+                output = "live preview"
+            else:
+                self.fail("unexpected command in chat preview")
+            return subprocess.CompletedProcess([], 0, stdout=output.encode(), stderr=b"")
+
+        async def read():
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=self.app),
+                    base_url="http://testserver", cookies=self.client.cookies) as client:
+                return await asyncio.gather(client.get(base+"/transcript"), client.get(base+"/tail"))
+
+        sample = {"session_id":"fixture", "provider":"kimi", "messages":[{"id":"1","role":"user","text":"fixture"}]}
+        with mock.patch.object(self.registry, "call", side_effect=agent_transport.AgentReplyTimeout("timed out")) as ws, \
+                mock.patch.object(SSHRunner, "run", ssh), mock.patch.object(SSHRunner, "transcript", return_value=sample):
+            transcript, preview = asyncio.run(read())
+        self.assertEqual(transcript.status_code, 200, transcript.text)
+        self.assertEqual(transcript.json()["session_id"], "fixture")
+        self.assertEqual(preview.status_code, 200, preview.text)
+        self.assertEqual(preview.json()["text"], "live preview")
+        self.assertEqual(len(probes), 1)
+        self.assertEqual(ws.call_count, 1)
 
     def test_capture_endpoint_uses_one_agent_round_trip(self):
         agent = self._connect_agent()

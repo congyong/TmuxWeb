@@ -1,0 +1,8 @@
+name = "dsh"
+display_name = "DeepSeek Harness"
+version = "1.3.0"
+api = 1
+entry = "plugin.py"
+description = "查看 dsh 原生会话、接收新消息并提交文本，在侧边栏添加和移除工作区与对话。"
+default_enabled = true
+permissions = []

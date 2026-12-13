@@ -29,6 +29,7 @@ function grab(name) {
 
 const pureSrc = [
   grab('matchInputCompletion'),
+  grab('dshPane'),
   grab('filterPaneCompletions'),
   grab('filterCommandCompletions'),
   grab('applyCompletion'),
@@ -91,7 +92,7 @@ test('filterPaneCompletions: matches title, command, number and #number', () => 
 });
 
 test('addressing ranks shared projects first and limits routing to other agents', () => {
-  const rows = [...PANES, {id:'node~%1',number:1,prefix:'robo',host_name:'远端',provider:'kimi',custom_name:'回归机'}];
+  const rows = [...PANES, {id:'dsh:one',provider:'dsh',title:'Web Chat'}, {id:'node~%1',number:1,prefix:'robo',host_name:'远端',provider:'kimi',custom_name:'回归机'}];
   const projects = new Map([['%2',['alpha','beta']],['node~%1',['beta']]]);
   const find = query => filterPaneCompletions(rows, query, '%2', projects, true).map(p=>p.id);
   assert.deepEqual(find(''), ['node~%1','%1']);
@@ -134,6 +135,7 @@ test('applyCompletion: replaces only the token, keeps the rest, moves the caret'
 const wiringSrc = [
   'let completeMatch=null,completeItems=[],completeIndex=0,completeOpen=false,completeSuppressed=false;',
   grab('matchInputCompletion'),
+  grab('dshPane'),
   grab('filterPaneCompletions'),
   grab('filterCommandCompletions'),
   'let completionLimit=40; const projectMap=new Map(),taskRecipients=new Map();function ensureMentionProjects(){}',
@@ -220,7 +222,7 @@ test('accept: the completion never calls the send path', () => {
 // ---- message actions: resend button ----
 
 const clockSource = page.slice(page.indexOf('  const clockTime='), page.indexOf('  function transcriptBubble('));
-const bubbleSrc = [clockSource, grab('esc'), grab('msgResendButton'), grab('transcriptBubble')].join('\n');
+const bubbleSrc = [grab('messageDate'), clockSource, grab('esc'), grab('msgResendButton'), grab('transcriptBubble')].join('\n');
 const bubble = new Function(
   'markdown', 'userBubbleHtml',
   bubbleSrc + '\nreturn transcriptBubble;',

@@ -110,6 +110,14 @@ def main():
                     "operation":"write", "path":"results/out.txt"})
                 assert req.status_code==200
                 page.evaluate("TmuxNeedsYouInbox.open()")
+                drawer = page.locator("#inbox-drawer")
+                expect(drawer).to_be_visible()
+                if width >= 1180:
+                    expect(page.locator("#inbox-backdrop")).to_be_hidden()
+                    bounds = page.locator("#main").bounding_box()
+                    assert bounds["x"] + bounds["width"] <= drawer.bounding_box()["x"] + 1
+                else:
+                    expect(page.locator("#inbox-backdrop")).to_be_visible()
                 review=page.locator("#inbox-tasks article").filter(has_text="文件写入申请")
                 expect(review).to_contain_text("results/out.txt")
                 review.get_by_role("button",name="拒绝申请").click()

@@ -11,6 +11,8 @@ macOS has no ``timeout`` to bound it).
 import os
 import shlex
 import shutil
+import sys
+from functools import lru_cache
 from pathlib import Path
 
 import providers
@@ -95,7 +97,7 @@ def probe_local() -> list[dict]:
             for spec in AGENTS if spec["name"] in found]
 
 
-def command_for(agent: str, args_text: str = "", binary: str = "") -> list[str]:
+def command_for(agent: str, args_text: str = "", binary: str = "", *, full_access: bool = False) -> list[str]:
     """``agent`` + its free-form arguments, as an argv list.
 
     ``binary`` is the absolute path the probe found on *that* host.  Using it
@@ -114,6 +116,15 @@ def command_for(agent: str, args_text: str = "", binary: str = "") -> list[str]:
     except ValueError as exc:
         raise ValueError("agent arguments are not valid shell words: %s" % exc) from exc
     head = (binary or "").strip() or spec["name"]
+    if full_access:
+        name = spec["name"]
+        options = extra[:extra.index("--")] if "--" in extra else extra
+        if name == "kimi" and ("--yolo" in options or "-y" in options):
+            raise ValueError("Kimi 完整授权使用 --auto。要使用 --yolo，请取消完整授权。")
+        flags = [flag for flag in FULL_ACCESS_FLAGS[name] if flag not in options]
+        if name == "codex" and "--yolo" in options:
+            flags = [flag for flag in flags if flag != "--dangerously-bypass-approvals-and-sandbox"]
+        return [head, *flags, *extra]
     return [head, *extra]
 
 
@@ -122,7 +133,39 @@ def render(command: list[str]) -> str:
     return shlex.join(command)
 
 
-def with_keep_open(command: list[str]) -> str:
+FULL_ACCESS_FLAGS = {
+    "claude": ("--dangerously-skip-permissions",),
+    "codex": ("--no-daemon", "--dangerously-bypass-approvals-and-sandbox"),
+    "hermes": ("--yolo",),
+    "kimi": ("--auto",),
+}
+
+
+@lru_cache(maxsize=1)
+def _remote_trust_source():
+    return Path(__file__).with_name("launch_trust.py").read_text(encoding="utf-8")
+
+
+def session_shell(command, keep_open, agent="", directory="", *, remote=False, supervisor=None):
+    launch = command
+    if directory and agent in ("codex", "kimi", "claude"):
+        if remote and supervisor:
+            launch = ["python3", "-I", "-c", _remote_trust_source(), agent, directory, *command]
+        elif remote:
+            # SSH and WS nodes need no installed copy of this web server.
+            wrapped = render(["python3", "-I", "-c", _remote_trust_source(), agent, directory, *command])
+            original = render(command)
+            wrapped = f"if command -v python3 >/dev/null 2>&1; then {wrapped}; else {original}; fi"
+            launch = ["sh", "-c", wrapped]
+        else:
+            script = str(Path(__file__).with_name("launch_trust.py").resolve())
+            launch = [sys.executable, "-I", script, agent, directory, *command]
+    if supervisor:
+        launch = [*supervisor, *launch]
+    return with_keep_open(launch, display_name=command[0]) if keep_open else render(launch)
+
+
+def with_keep_open(command: list[str], *, display_name="") -> str:
     """Agent command + a shell that survives it.
 
     An agent started in a tmux session *is* the session: if it exits (no PATH,
@@ -130,7 +173,7 @@ def with_keep_open(command: list[str]) -> str:
     is left staring at a console that "created something" and then lost it.  Keep
     the pane, print why it ended, and drop into a shell.
     """
-    name = shlex.quote(command[0] if command else "agent")
+    name = shlex.quote(display_name or (command[0] if command else "agent"))
     return (f"{render(command)}; __tmuxweb_rc=$?; "
             "printf '\n[%s 已退出，code %s] 会话保留，可直接继续输入\n' "
             f"{name} \"$__tmuxweb_rc\"; exec \"${{SHELL:-bash}}\"")

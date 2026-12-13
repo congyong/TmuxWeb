@@ -1,0 +1,229 @@
+"""Keep Chat and Terminal choices with their own workspace tab and browser window."""
+from pathlib import Path
+import sys
+from urllib.parse import parse_qs, unquote, urlsplit
+
+from playwright.sync_api import expect, sync_playwright
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from tests.test_tmux_web import TmuxWebTests
+
+
+def main():
+    fixture = TmuxWebTests()
+    fixture.setUp()
+    try:
+        with fixture.client as client, sync_playwright() as pw:
+            fixture.login()
+            local = dict(fixture.tmux.panes[0], id="%4", number=4, provider="codex", title="同名窗口")
+            remote = dict(local, id="node~%4", prefix="node")
+            siblings = [dict(local, id=f"%{n}", number=n) for n in range(5,13)]
+            hosts = [{"id":"localhost", "panes":[local,*siblings]}, {"id":"node", "panes":[remote]}]
+            browser = pw.chromium.launch()
+            for width in (1440,1180,1024,900,834,768,390):
+                context = browser.new_context(viewport={"width":width,"height":844}, has_touch=width==390,
+                                              service_workers="block")
+                sockets = []
+                name_writes = []
+                def route(request):
+                    path = urlsplit(request.request.url).path
+                    if path == "/" or path.startswith("/assets/"):
+                        res = client.get(path)
+                        return request.fulfill(status=res.status_code, body=res.content,
+                                               content_type=res.headers["content-type"])
+                    if path.endswith("/name") and request.request.method == "POST":
+                        name = request.request.post_data_json["name"]
+                        name_writes.append((unquote(path), name))
+                        return request.fulfill(json={"custom_name":name})
+                    if path.startswith("/api/home/recent/pin/") and request.request.method == "PATCH":
+                        name_writes.append((unquote(path), request.request.post_data_json["label"]))
+                        return request.fulfill(json={})
+                    if path == "/api/home/recent" and request.request.method == "GET":
+                        return request.fulfill(json={"recent":[{"pane":pane,"title":"同名收藏","favorite":True} for pane in ("%4","node~%4")]})
+                    if path == "/api/hosts":
+                        return request.fulfill(json={"hosts":hosts})
+                    if path.endswith("/transcript"):
+                        return request.fulfill(json={"provider":"codex","signature":"sample",
+                                                    "messages":[{"id":"a","role":"user","text":"模拟消息"}]})
+                    return request.fulfill(json={"items":[],"panes":[],"prefs":{}})
+
+                def socket(ws):
+                    path = unquote(urlsplit(ws.url).path)
+                    if path.startswith("/ws/terminal/"):
+                        sockets.append(path)
+
+                context.route("**/*",route)
+                context.route_web_socket("**/*",socket)
+                context.add_init_script("""if (!sessionStorage.getItem('tmux-workspace-tabs')) {
+                    sessionStorage.setItem('tmux-workspace-tabs', JSON.stringify(['%4','node~%4','%5','%6','%7','%8','%9','%10','%11','%12']));
+                }
+                localStorage.setItem('tmux-web-mode','terminal');
+                """)
+                page = context.new_page()
+                def mode(owner,pane,view):
+                    expect(owner.locator('#workspace-tabs [aria-current]')).to_have_attribute('data-open',pane)
+                    expect(owner.locator('#terminal-mode-button')).to_have_attribute('aria-pressed',str(view=='terminal').lower())
+                    expect(owner.locator('#chat-mode')).to_have_attribute('aria-pressed',str(view=='chat').lower())
+                    assert parse_qs(urlsplit(owner.url).query)['mode']==[view]
+                    assert owner.locator('.app').evaluate("el=>el.classList.contains('terminal-view')")==(view=='terminal')
+                def activate(selector):
+                    control=page.locator(selector)
+                    if width==390: control.tap()
+                    else: control.press("Enter")
+
+                page.goto("http://tmuxweb.test/?pane=%254&mode=chat")
+                mode(page,"%4","chat")
+                if width>=1024:
+                    # Full screen is the whole page with the sidebar folded; the sidebar opens again inside it.
+                    full=page.locator('#fullscreen')
+                    app=page.locator('.app')
+                    folded=lambda: app.evaluate("el=>el.classList.contains('sidebar-collapsed')")
+                    expect(full).to_have_text('对话全屏')
+                    assert not folded()
+                    full.click()
+                    expect(full).to_have_text('退出全屏')
+                    assert page.evaluate("document.fullscreenElement===document.querySelector('.app')") and folded()
+                    page.locator('#menu').click()
+                    expect(page.locator('#sidebar-close')).to_be_visible()
+                    assert not folded() and page.evaluate("!!document.fullscreenElement")
+                    page.wait_for_function("document.querySelector('#sidebar').getBoundingClientRect().width>100", timeout=3000)
+                    full.click()
+                    expect(full).to_have_text('对话全屏')
+                    assert page.evaluate("!document.fullscreenElement") and not folded()
+                # The header toggle folds the tab strip away in Chat and in the terminal, and remembers it.
+                toggle=page.locator('#tabs-toggle')
+                tall=page.locator('.workspace-head').evaluate("el=>el.getBoundingClientRect().height")
+                expect(toggle).to_have_attribute('aria-expanded','true')
+                activate('#tabs-toggle')
+                expect(page.locator('#workspace-strip')).to_be_hidden()
+                expect(toggle).to_have_attribute('aria-expanded','false')
+                expect(toggle).to_have_attribute('aria-label','显示分页栏')
+                assert page.locator('.workspace-head').evaluate("el=>el.getBoundingClientRect().height")<tall-20
+                page.reload()
+                expect(page.locator('#selected-title')).to_be_visible()
+                expect(page.locator('#workspace-strip')).to_be_hidden()
+                activate("#terminal-mode-button")
+                expect(page.locator('#workspace-strip')).to_be_hidden()
+                host=page.locator('#terminal-host').evaluate("el=>el.getBoundingClientRect().height")
+                activate('#tabs-toggle')
+                expect(page.locator('#workspace-strip')).to_be_visible()
+                expect(toggle).to_have_attribute('aria-label','隐藏分页栏')
+                assert page.locator('#terminal-host').evaluate("el=>el.getBoundingClientRect().height")<host-20
+                activate("#chat-mode")
+                mode(page,"%4","chat")
+                activate("#terminal-mode-button")
+                mode(page,"%4","terminal")
+                activate('#workspace-tabs [data-open="node~%4"]')
+                mode(page,"node~%4","chat")
+                page.locator('#input').fill('保留这份草稿')
+                if width==390:
+                    # Compact Chat keeps its navigation tucked away after editing.
+                    page.locator('#input').blur()
+                    expect(page.locator('#workspace-strip')).to_be_hidden()
+                    page.locator('#chat-corner-menu').tap()
+                    page.locator('#sidebar-close').tap()
+                    expect(page.locator('#workspace-strip')).to_be_visible()
+                activate('#workspace-tabs [data-open="%4"]')
+                mode(page,"%4","terminal")
+                activate('#workspace-tabs [data-open="node~%4"]')
+                mode(page,"node~%4","chat")
+                expect(page.locator('#input')).to_have_value('保留这份草稿')
+                page.reload()
+                mode(page,"node~%4","chat")
+                activate('#workspace-tabs [data-open="%4"]')
+                mode(page,"%4","terminal")
+                assert '/ws/terminal/node~%4' not in sockets and '/ws/terminal/%4' in sockets, sockets
+                if width in (1440,390):
+                    page.evaluate("""() => {
+                      const original=window.setTimeout;
+                      window.setTimeout=(fn,ms,...args)=>ms===15000
+                        ? original(()=>{fn(...args);window.didSuspend=true},1)
+                        : original(fn,ms,...args);
+                      Object.defineProperty(document,'hidden',{configurable:true,value:true});
+                      document.dispatchEvent(new Event('visibilitychange'));
+                    }""")
+                    page.wait_for_function('window.didSuspend === true')
+                    mode(page,"%4","terminal")
+                    count=len(sockets)
+                    page.evaluate("delete document.hidden; document.dispatchEvent(new Event('visibilitychange'))")
+                    for _ in range(80):
+                        if len(sockets)>count: break
+                        page.wait_for_timeout(25)
+                    mode(page,"%4","terminal")
+                    assert len(sockets)==count+1
+                    other=context.new_page()
+                    other.goto("http://tmuxweb.test/?pane=%254")
+                    mode(other,"%4","chat")
+                    mode(page,"%4","terminal")
+                    other.close()
+                activate('#workspace-tabs [data-dismiss="%4"]')
+                mode(page,"node~%4","chat")
+                page.goto("http://tmuxweb.test/?pane=%254")
+                mode(page,"%4","chat")
+                # Identical names and pane numbers on two hosts must keep distinct edit targets.
+                page.evaluate("TmuxTheme.set('github')")
+                if width > 760 and page.locator('.app.sidebar-collapsed').count():
+                    page.locator('#menu').click()
+                target = page.locator('#workspace-tabs [data-open="node~%4"]')
+                target.evaluate("el => {window.savedTabButton=el}")
+                if width == 390:
+                    # Double-click the visible end of a partially clipped tab, without re-locating.
+                    point = target.evaluate("""el => {
+                        const list=el.closest('#workspace-tabs');
+                        list.scrollLeft=el.parentElement.offsetLeft+el.offsetWidth-40;
+                        const box=el.getBoundingClientRect();
+                        return [box.right-15,box.top+box.height/2];
+                    }""")
+                    page.mouse.dblclick(*point)
+                else:
+                    target.locator('span').dblclick()
+                heading = page.locator('#selected-title')
+                expect(heading).to_have_text('同名收藏')
+                expect(heading).to_have_attribute('data-pane','node~%4')
+                # Hit the actual title below the strip (including on touch layouts).
+                if width == 390:
+                    heading.tap()
+                else:
+                    heading.dblclick()
+                expect(page.locator('#file-dialog')).to_be_visible()
+                expect(page.locator('#fd-msg')).to_contain_text("node~%4")
+                assert target.evaluate("el => el === window.savedTabButton")
+                mode(page,"node~%4","chat")
+                if width > 760:
+                    assert not page.locator('.app.sidebar-collapsed').count()
+                page.locator('#fd-input').fill('只改远端')
+                page.locator('#fd-ok').click()
+                expect(target).to_contain_text('只改远端')
+                local_tab = page.locator('#workspace-tabs [data-open="%4"]')
+                expect(local_tab).to_contain_text('同名收藏')
+                assert name_writes == [('/api/panes/node~%4/name','只改远端'),
+                                       ('/api/home/recent/pin/node~%4','只改远端')], name_writes
+                # A selection change while editing must cancel, even with a valid new title.
+                heading.press('Enter')
+                expect(page.locator('#fd-msg')).to_contain_text('node~%4')
+                local_tab.evaluate("el => el.click()")
+                page.locator('#fd-input').fill('过期的改名')
+                page.locator('#fd-ok').click()
+                mode(page,"%4","chat")
+                expect(heading).to_have_text('同名收藏')
+                assert len(name_writes) == 2
+                # If selection changes between press and release, the shared header DOM
+                # must not resolve the gesture against its replacement pane.
+                heading.hover()
+                page.mouse.down()
+                target.evaluate("el => el.click()")
+                page.mouse.up()
+                expect(page.locator('#file-dialog')).to_be_hidden()
+                mode(page,"node~%4","chat")
+                expect(heading).to_have_text('只改远端')
+                assert page.evaluate("document.documentElement.scrollWidth<=innerWidth+1")
+                context.close()
+                print(f"{width}px pass",flush=True)
+            browser.close()
+            assert not fixture.tmux.keys and not fixture.tmux.sent
+    finally:
+        fixture.tearDown()
+
+
+if __name__=="__main__":
+    main()

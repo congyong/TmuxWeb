@@ -1,3 +1,4 @@
+import fcntl
 import os
 import shutil
 import subprocess
@@ -24,6 +25,20 @@ class BotHomeTests(unittest.TestCase):
         env = patch.dict(os.environ, {"TMUXWEB_BOTS_DIR":str(self.work/"bots"), "HERMES_HOME":str(self.work/"owner")})
         env.start()
         self.addCleanup(env.stop)
+
+    def test_topic_reads_are_cached_and_require_a_bound_chat(self):
+        backend = FakeTmux()
+        client = TestClient(federation_app(backend, *memory_stores()))
+        endpoint = "/api/panes/%254/bot-topic"
+        self.assertEqual(client.get(endpoint).status_code, 401)
+        client.post("/login", data={"password":"unit-test-admin-password"})
+        self.assertEqual(client.get(endpoint).status_code, 404)
+        backend.panes[0]["bot_chat"] = "a"*24 + "/" + "b"*24
+        rows = [{"role":"user","text":"回归测试的日志"}, {"role":"assistant","text":"完成","turn_final":True}]
+        with patch.object(backend, "transcript", return_value={"messages":rows, "session_id":"first"}) as read:
+            self.assertEqual(client.get(endpoint).json(), {"title":"回归测试的日志"})
+            self.assertEqual(client.get(endpoint).json(), {"title":"回归测试的日志"})
+            read.assert_called_once()
 
     def test_delete_archives_only_an_inactive_bot_and_preserves_shared_credentials(self):
         backend = FakeTmux()
@@ -97,6 +112,16 @@ class BotHomeTests(unittest.TestCase):
         (data/"state.db").write_bytes(b"existing history")
         (data/"installs").mkdir()
         other = bot_home.create("另一个 Bot","hermes")
+        # A live gateway caches the physical home and refuses to authenticate peers
+        # if that path becomes a symlink, even if state.db still has the same inode.
+        with (data/"gateway.lock").open("a+b") as gateway:
+            fcntl.flock(gateway, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            with ThreadPoolExecutor(4) as pool:
+                active = list(pool.map(lambda _:bot_home.environment(bot)["HERMES_HOME"], range(8)))
+            self.assertEqual(active, [str(data)] * 8)
+            self.assertEqual(data.resolve(), data)
+            self.assertEqual(legacy.readlink(), data)
+            locked_inode = os.fstat(gateway.fileno())
         with ThreadPoolExecutor(4) as pool:
             aliases = list(pool.map(lambda _:bot_home.hermes_profile(base), range(8)))
         a, b = aliases[0], Path(bot_home.environment(other)["HERMES_HOME"])
@@ -104,6 +129,7 @@ class BotHomeTests(unittest.TestCase):
         self.assertEqual(a.parent,b.parent)
         self.assertFalse(a.samefile(b))
         self.assertTrue((a/"state.db").samefile(data/"state.db"))
+        self.assertTrue(os.path.samestat(locked_inode, (a/"gateway.lock").stat()))
         self.assertFalse((b/"state.db").exists())
         with patch.dict(os.environ, HERMES_HOME=str(b)):
             self.assertEqual(bot_home.hermes_profile(base),a)
@@ -123,6 +149,30 @@ class BotHomeTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,"名称已被其他目录使用"):
             bot_home.hermes_profile(base)
         self.assertEqual(fresh.readlink(),b)
+
+    def test_archive_cannot_move_legacy_database_while_gateway_owns_it_without_panes(self):
+        bot = bot_home.create("旧 Bot", "hermes")
+        base = bot_home.directory(bot["id"])
+        data = base / ".hermes"
+        physical = data.readlink()
+        data.unlink()
+        physical.rename(data)
+        alias = self.work / "owner/profiles" / ("tmuxweb-" + bot["id"])
+        alias.symlink_to(data, target_is_directory=True)
+        db = data / "state.db"
+        db.write_bytes(b"original")
+        original = db.stat()
+        with (data / "gateway.lock").open("a+b") as gateway:
+            fcntl.flock(gateway, fcntl.LOCK_EX)
+            with self.assertRaises(bot_home.BotInUse):
+                bot_home.archive(FakeTmux(), bot["id"])
+            self.assertTrue(os.path.samestat(original, (alias / "state.db").stat()))
+            self.assertEqual(data.resolve(), data)
+        bot_home.archive(FakeTmux(), bot["id"])
+        self.assertFalse(base.exists())
+        bot_home.create(bot["name"], "hermes")
+        self.assertTrue(os.path.samestat(original, (alias / "state.db").stat()))
+        self.assertFalse(db.exists())
 
     @unittest.skipUnless(shutil.which("tmux"), "requires tmux")
     def test_four_launches_replay_and_resume_on_private_socket(self):
@@ -208,6 +258,15 @@ class BotHomeTests(unittest.TestCase):
             bot, = catalog["bots"]
             self.assertEqual(bot["name"],"评审")
             doc = "/api/hosts/"+node+"/bots/"+bot["id"]+"/memory"
+            invite = parent.post("/api/hosts/"+node+"/bots/"+bot["id"]+"/share-link",json={"writable":False})
+            self.assertEqual(invite.status_code,201,invite.text)
+            public = TestClient(parent.app)
+            endpoint = invite.json()["url"]+"/api/bot"
+            self.assertEqual(public.post(endpoint,json={"action":"list"}).json()["chats"][0]["chat"],"1"*24)
+            self.assertEqual(public.post(endpoint,json={"action":"document","kind":"user"}).status_code,200)
+            self.assertEqual(public.post(endpoint,json={"action":"create","chat":"a"*24}).status_code,403)
+            self.assertEqual(child.post("/api/fed/bot-workspaces/"+bot["id"],json={"action":"inspect"},
+                             headers={"Authorization":"Bearer "+limited}).status_code,403)
             before = parent.get(doc).json()
             body = {"content":"跨 Chat 约定","revision":before["revision"]}
             self.assertEqual(parent.post(doc,json=body).json()["content"],body["content"])
@@ -238,7 +297,7 @@ class BotHomeTests(unittest.TestCase):
         for agent in bot_home.PROFILES:
             bot = bot_home.create(agent, agent)
             base = bot_home.directory(bot["id"])
-            for kind in ("soul", "memory"):
+            for kind in ("soul", "user", "memory"):
                 read = bot_home.document(bot["id"], kind)
                 write = bot_home.document(bot["id"], kind, "配置", read["revision"])
                 self.assertEqual((base/(kind.upper()+".md")).read_text(), "配置")

@@ -19,6 +19,7 @@ without a server.
 
 from __future__ import annotations
 
+import json
 import logging
 import sqlite3
 import threading
@@ -59,6 +60,7 @@ class HomeStore:
         with self._lock:
             self._conn.execute("""CREATE TABLE IF NOT EXISTS pane_projects (
                 pane TEXT PRIMARY KEY, project TEXT NOT NULL)""")
+            self._conn.execute("CREATE TABLE IF NOT EXISTS workspace_tabs (slot INTEGER PRIMARY KEY, state TEXT NOT NULL)")
             self._conn.execute("CREATE TABLE IF NOT EXISTS projects (name TEXT PRIMARY KEY)")
             self._conn.execute("""CREATE TABLE IF NOT EXISTS pane_project_links (
                 pane TEXT NOT NULL, project TEXT NOT NULL, PRIMARY KEY(pane, project))""")
@@ -240,6 +242,40 @@ class HomeStore:
     def assign_project(self, pane, project):
         self.update_memberships(pane, legacy=project)
 
+    def workspace_tabs(self, seed=(), changes=()):
+        """Persist account tabs in visual order, with independent least-recently-used eviction."""
+        with self._lock, self._conn:
+            if seed or changes:
+                self._conn.execute("BEGIN IMMEDIATE")
+            row = self._conn.execute("SELECT state FROM workspace_tabs WHERE slot=1").fetchone()
+            state = json.loads(row[0]) if row else {"tabs":list(dict.fromkeys(seed))[-10:], "recent":[], "seen":[]}
+            tabs, recent, seen = state["tabs"], state["recent"], state["seen"]
+            if not row:
+                recent.extend(tabs)
+            dirty = not row and bool(seed)
+            for change in changes:
+                if change["key"] in seen:
+                    continue
+                if "visit" in change:
+                    pane = change["visit"]
+                    if pane not in tabs:
+                        tabs.append(pane)
+                    if pane in recent:
+                        recent.remove(pane)
+                    recent.append(pane)
+                    if len(tabs) > 10:
+                        tabs.remove(recent.pop(0))
+                else:
+                    removed = set(change["remove"])
+                    tabs[:] = [pane for pane in tabs if pane not in removed]
+                    recent[:] = [pane for pane in recent if pane not in removed]
+                seen.append(change["key"])
+                del seen[:-128]
+                dirty = True
+            if dirty:
+                self._conn.execute("INSERT OR REPLACE INTO workspace_tabs VALUES (1,?)", (json.dumps(state),))
+            return {"tabs":tabs,"recent":recent}
+
     def get_prefs(self) -> dict[str, str]:
         with self._lock:
             rows = self._conn.execute("SELECT key, value FROM prefs").fetchall()
@@ -341,6 +377,11 @@ class HomeStore:
                 (MAX_RECENT,),
             )
             self._conn.commit()
+
+    def last_visit(self, pane_id: str) -> float:
+        with self._lock:
+            row = self._conn.execute("SELECT visited_at FROM recent WHERE pane_id=?", (pane_id,)).fetchone()
+        return float(row[0]) if row else 0.0
 
     def recent(self, limit: int = 4) -> list[dict]:
         with self._lock:

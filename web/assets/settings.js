@@ -292,36 +292,6 @@
       </div>
     </section>
 
-    <section class="ts-block">
-      <button class="ts-row" type="button" id="ts-lab-toggle" aria-expanded="false" aria-controls="ts-lab-panel">
-        <span>实验性</span><span class="ts-caret" aria-hidden="true"></span>
-      </button>
-      <div class="ts-panel" id="ts-lab-panel" hidden>
-      <p class="ts-hint">可能不稳定、默认关着的功能。下面的开关各自独立，随账号同步。</p>
-
-      <div class="ts-row ts-static">
-        <span>手动查看交互</span>
-        <button class="ts-switch" type="button" role="switch" id="ts-manual-inspect"
-          aria-label="手动查看交互" aria-checked="false" aria-describedby="ts-inspect-hint"></button>
-      </div>
-      <p class="ts-hint" id="ts-inspect-hint">打开后可手动查看终端交互，并在聊天工具栏选择内嵌、浮窗或仅手动查看。</p>
-      <p class="ts-state" id="ts-inspect-state" role="status"></p>
-
-    <section class="ts-block">
-      <button class="ts-row" type="button" id="ts-pause-toggle" aria-expanded="false" aria-controls="ts-pause-panel">
-        <span>暂停实时刷新按钮（实验性）</span><span class="ts-caret" aria-hidden="true"></span>
-      </button>
-      <div class="ts-panel" id="ts-pause-panel" hidden>
-        <p class="ts-hint">顶栏那个「暂停实时刷新」按钮。默认隐藏：要冻结某个 pane 的画面手动看一会儿时才用得上。</p>
-        <div class="ts-tabs" role="group" aria-label="暂停实时刷新按钮">
-          <button type="button" data-ts-pause="off" class="on">关</button>
-          <button type="button" data-ts-pause="on">开</button>
-        </div>
-        <p class="ts-state" id="ts-pause-state" role="status"></p>
-      </div>
-    </section>
-      </div>
-    </section>
 
     <section class="ts-block">
       <button class="ts-row" type="button" id="ts-tunnel-toggle" aria-expanded="false" aria-controls="ts-tunnel-panel">
@@ -594,17 +564,6 @@
     }
   }
 
-  // 嵌套在「实验性」里面的两个小分区：各自独立开合，不参与互斥
-  const subsections = [['ts-pause-toggle', 'ts-pause-panel']];
-
-  function toggleSubsection(toggleId) {
-    const pair = subsections.find(([id]) => id === toggleId);
-    if (!pair) return;
-    const panel = $(pair[1]);
-    panel.hidden = !panel.hidden;
-    $(pair[0]).setAttribute('aria-expanded', String(!panel.hidden));
-  }
-
   function toggleSection(toggleId, force) {
     const pair = sections.find(([id]) => id === toggleId);
     if (!pair) return;
@@ -645,64 +604,17 @@
   const PREVIEW_KEY = 'tmux-preview-delay';
   const PREVIEW_VALUES = new Set(['off', '1', '2', '3']);
 
-  const PAUSE_KEY = 'tmux-pause-button';
-  function paintPauseButton(on) {
-    for (const button of document.querySelectorAll('[data-ts-pause]')) {
-      button.classList.toggle('on', (button.dataset.tsPause === 'on') === on);
-    }
-    try { localStorage.setItem(PAUSE_KEY, on ? 'on' : 'off'); } catch {}
-    window.dispatchEvent(new CustomEvent('tmuxweb:pause-button', {detail: on}));
-  }
-
   let inspectWrites = 0;
   function paintManualInspect(on) {
-    $('ts-manual-inspect').setAttribute('aria-checked', String(on));
     window.dispatchEvent(new CustomEvent('tmuxweb:manual-inspect', {detail: on}));
-  }
-
-  async function toggleManualInspect() {
-    const button = $('ts-manual-inspect');
-    const on = button.getAttribute('aria-checked') !== 'true';
-    inspectWrites++;
-    button.disabled = true;
-    try {
-      const result = await api('/api/prefs', {method: 'PUT', headers: {'Content-Type': 'application/json'},
-        body: JSON.stringify({manual_inspect: on ? 'on' : 'off'})});
-      const saved = result.prefs.manual_inspect;
-      paintManualInspect(saved === 'on');
-      try { localStorage.setItem('tmux-manual-inspect', saved); } catch {}
-      note($('ts-inspect-state'), '');
-    } catch (error) {
-      note($('ts-inspect-state'), '保存失败：' + error.message, 'bad');
-    } finally {
-      button.disabled = false;
-    }
   }
 
   async function loadExperimentalPrefs() {
     const writes = inspectWrites;
-    let on = false;
-    try { on = localStorage.getItem(PAUSE_KEY) === 'on'; } catch {}
-    paintPauseButton(on);
     try {
       const data = await api('/api/prefs');
       if (writes === inspectWrites) paintManualInspect(data.prefs?.manual_inspect === 'on');
-      const server = (data.prefs || {}).pause_button;
-      if (server === 'on' || server === 'off') paintPauseButton(server === 'on');
     } catch { /* 离线：用本地镜像 */ }
-  }
-
-  async function savePauseButtonPref(on) {
-    paintPauseButton(on);
-    try {
-      await api('/api/prefs', {
-        method: 'PUT', headers: {'Content-Type': 'application/json'},
-        body: JSON.stringify({pause_button: on ? 'on' : 'off'}),
-      });
-      note($('ts-pause-state'), on ? '已打开：顶栏出现暂停按钮' : '已关闭：按钮不再显示', on ? 'ok' : '');
-    } catch {
-      note($('ts-pause-state'), '保存到账号失败，已记在本浏览器', 'bad');
-    }
   }
 
   // ---- 公网地址（零配置隧道）：只读服务端状态，开关走 /api/tunnel
@@ -1243,13 +1155,11 @@
     sections = [['ts-child-toggle', 'ts-child-panel'],
                 ['ts-pw-toggle', 'ts-pw-panel'], ['ts-direct-toggle', 'ts-direct-panel'],
                 ['ts-io-toggle', 'ts-io-panel'],
-                ['ts-plugin-toggle', 'ts-plugin-panel'], ['ts-theme-toggle', 'ts-theme-panel'],
-                ['ts-lab-toggle', 'ts-lab-panel']];
+                ['ts-plugin-toggle', 'ts-plugin-panel'], ['ts-theme-toggle', 'ts-theme-panel']];
     for (const [toggleId] of sections) $(toggleId).onclick = () => {
       toggleSection(toggleId);
       if (toggleId === 'ts-plugin-toggle' && !$('ts-plugin-panel').hidden) loadPlugins();
     };
-    for (const [toggleId] of subsections) $(toggleId).onclick = () => toggleSubsection(toggleId);
     for (const button of dialog.querySelectorAll('[data-ts-tab]')) {
       button.onclick = () => selectTab(button.dataset.tsTab);
     }
@@ -1331,10 +1241,6 @@
     $('ts-transfer-direct').addEventListener('click', () => toggleTransferDirect());
     $('ts-sidebar-memory').addEventListener('click', () => toggleSidebarMemory());
     $('ts-preview-delay').addEventListener('change', event => savePreviewDelay(event.target.value));
-  for (const button of document.querySelectorAll('[data-ts-pause]')) {
-    button.addEventListener('click', () => savePauseButtonPref(button.dataset.tsPause === 'on'));
-  }
-  $('ts-manual-inspect').onclick = toggleManualInspect;
   window.addEventListener('storage', event => {
     if (event.key !== 'tmux-manual-inspect') return;
     inspectWrites++;
@@ -1354,6 +1260,9 @@
     });
     $('ts-logout').onclick = async () => {
       try { await fetch('/logout', { method: 'POST' }); } catch { /* the redirect decides */ }
+      // Signing out also drops what this browser saved to open quickly: the stored page and the last chats.
+      try { navigator.serviceWorker?.controller?.postMessage('forget-pages'); } catch { /* no worker */ }
+      try { window.TmuxPaneCache?.clear(); } catch { /* storage unavailable */ }
       location.href = '/login';
     };
     for (const button of dialog.querySelectorAll('[data-ts-export]')) {

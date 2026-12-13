@@ -63,19 +63,12 @@ def manual_inspection(page):
     expect(placement.locator('option[value="manual"]')).to_have_js_property("disabled", True)
 
     def change_setting(enabled):
-        page.evaluate("window.TmuxSettings.open()")
-        lab = page.locator("#ts-lab-toggle")
-        if lab.get_attribute("aria-expanded") != "true":
-            lab.click()
-        switch = page.get_by_role("switch", name="手动查看交互")
-        expect(switch).to_have_attribute("aria-checked", str(not enabled).lower())
-        assert switch.evaluate("""el => {
-            const row = el.parentNode, r = row.getBoundingClientRect();
-            return row.scrollWidth <= row.clientWidth + 1 && el.getBoundingClientRect().right <= r.right;
-        }""")
-        switch.click()
-        expect(switch).to_have_attribute("aria-checked", str(enabled).lower())
-        page.locator("#ts-close").click()
+        # Settings no longer carries this switch; the saved preference still decides.
+        page.evaluate("""async on => {
+            await fetch('/api/prefs',{method:'PUT',headers:{'Content-Type':'application/json'},
+                body:JSON.stringify({manual_inspect:on?'on':'off'})});
+            window.dispatchEvent(new CustomEvent('tmuxweb:manual-inspect',{detail:on}));
+        }""", enabled)
 
     expect(placement).to_be_hidden()
     page.evaluate("localStorage.setItem('tmux-interaction-placement','popup')")

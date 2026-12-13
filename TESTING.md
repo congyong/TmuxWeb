@@ -31,7 +31,7 @@
 
 - 聊天块操作：发一条含 python 代码 / mermaid / 表格的消息（或在 `?debug=1` 下用 `window.tmuxwebUi.renderTranscript` 注入），应出现 3 个 `.block-wrap`；代码块「复制」后按钮变「已复制」，mermaid 渲染成 SVG（3 个节点），表格「源码」与「渲染」可来回切并显示 markdown 源码；消息底部「复制全部」位于卡片内、有上分隔线。代码里的 `<` `>` `&` 必须原样显示（曾经因为预转义 + marked 二次转义变成 `&gt;`），消息里的 `<script>` 必须作为文本显示（`window.__pwned` 未被置位）。
 
-- 只读分享：创建分享时取消勾选「允许访客继续对话」，打开 `/share/<slug>` 应显示橙色「只读」徽标、底部是「只读分享：可以查看内容，但不能发送消息。」且没有输入框；`POST /share/<slug>/api/input` 返回 403 `this share is read-only`，而 `/api/transcript` 仍是 200；勾选创建的分享输入框正常且能发送。旧 `shares.db` 重启后应自动补上 `allow_input` 列（默认 1，老分享保持可对话）。
+- 只读分享：创建分享时取消勾选「允许访客输入」，打开 `/share/<slug>` 应进入与控制台相同的 Chat 界面，顶部显示「共享会话 · 只读」，没有输入框和终端按钮；`POST /share/<slug>/c/api/panes/<pane>/input` 返回 403，`/c/api/panes/<pane>/transcript` 仍是 200，其他窗格返回 404，文件、设置等接口返回 403。勾选输入和终端后，输入框可发送，终端视图只显示并操作该窗格。浏览器回归：`python tests/browser/bot_share.py`、`python tests/browser/share_permissions.py`；单测：`python -m unittest tests.test_share_console`。
 
 
 - 远端 transcript 增量传输：`cd tests && python -m unittest test_remote_hosts -k incremental` 应通过（第二次轮询只带字节偏移、文件被重写时整窗重取、文件消失时回退定位）；`python -m unittest test_remote_hosts -k gzip` 验证 gzip 负载解码与损坏负载报错。实测一台 300MB 会话的远端主机：首次 `/api/panes/<pane>/transcript` 约 8s，之后 1-2s，响应体 ≤60KB。
@@ -111,7 +111,6 @@
 - 插件管理界面：设置面板里「插件」一节列出所有插件（名称/版本/描述/错误），开关可点；关掉 relay 后 `/api/relay/log` 立刻 404 而控制台照常；再打开恢复 200；刷新页面/重启服务后选择保持。
 - 插件：`GET /api/plugins` 需要登录；默认启用 `relay` 和 `agent`（设置中显示 WebSocket Transport），列表中没有 `example`；`TMUX_WEB_PLUGINS=none` 时 `/api/relay/log` 应 404 且服务照常启动；默认安装中 `/api/example/ping` 返回 404；放一个 `raise` 的插件进去，服务必须仍能启动、`error` 字段里能看到原因。
 - 侧边栏顶部：标题在上一行、图标在下面一行；桌面上把侧栏拖窄（≤240px），图标应**换到第二行**（左对齐、间距一致），7/6 个图标全部可见且**没有横向滚动**；手机（触屏）上图标 40px、一行、可横滑，右边缘能看到「底色渐隐」提示。
-- 暂停：终端视图点 ⏸ 后画面必须**保持原样**（不黑屏、不闪白），DOM/文字在几秒内不再变化；状态点亮灰、文字"已暂停实时刷新（点 ▶ 继续）"；点 ▶ 后恢复实时（终端重绘、聊天继续轮询），**恢复过程不能出现黑屏空档**（可用每 80ms 采样 `.xterm-rows` 文字长度，长度不应跌到接近 0）。聊天模式暂停时消息也不能消失。
 - 发送状态（输入框下方那一行）：发送中/重发中为灰色，**发送失败必须是红色**（不是绿色），成功后显示绿色「已发送 ✓」并在约 1.4 秒后自动清空；点「重发」成功后这一行也必须跟着变成「已发送 ✓」，不能残留上一次的「发送失败」。
 - 消息时间：控制台里每条消息下方那一行，左边是时间（今天 `HH:MM`、更早 `MM-DD HH:MM`），右边是「复制全部」；用户（灰）和 agent（白）气泡都一致；390px 下不换行、不挤压；`/preview` 与多窗口里的对话同样显示。
 - 图标：消息下的「复制全部」/代码块的「复制」/预览页的「复制」前面是 `icon.png` 里的双矩形图标（矢量）；控制台、主页和多窗口页的分享入口使用 Octicons 的 share-24（#i-share）；控制台页面里不应再出现 `ico-mask` 或 `/assets/ic-`。

@@ -22,6 +22,22 @@ class AgentCallStoreTests(unittest.TestCase):
         self.store = agent_calls.AgentCallStore(str(Path(self.tmp.name) / "calls.db"))
         self.addCleanup(self.store.close)
 
+    def test_sent_history_survives_ack_expiry_and_reopening(self):
+        stamp=time.time()-172800
+        with patch("tmuxweb.agent_calls.time.time",return_value=stamp):
+            sent=self.store.start("%1","node~%2","完整问题"*160,"message",return_session="chat-a")
+            self.store.start("%1","%3","另一段对话","message",return_session="chat-b")
+        with self.store._connection:
+            self.store._connection.execute("UPDATE calls SET return_state='received' WHERE id=?",(sent.id,))
+        self.assertEqual(self.store.outbound("%1"),[])
+        reader=agent_calls.AgentCallStore(str(Path(self.tmp.name)/"calls.db"))
+        self.addCleanup(reader.close)
+        page=reader.sender_history("%1","chat-a",stamp+1,False)
+        self.assertEqual([c["id"] for c in page["calls"]],[sent.id])
+        self.assertEqual(page["calls"][0]["question"],sent.question)
+        self.assertNotIn("calls",reader.sender_history("%1","chat-a",stamp+1,False,page["revision"]))
+        self.assertEqual(reader.sender_history("%1","chat-a",stamp+1,True)["calls"],[])
+
     def test_a_finished_call_keeps_the_answer_and_the_duration(self):
         call = self.store.start("%1", "%2", "几点了？")
         self.assertEqual(call.status, "running")
@@ -219,6 +235,20 @@ class AgentCallApiTests(unittest.TestCase):
         self.assertEqual([row["id"] for row in result["items"]], [ident])
         self.assertFalse(self.tmux.sent or self.tmux.keys)
 
+    def test_shared_mcp_rejects_missing_invalid_or_unknown_caller_before_delivery(self):
+        catalogue = self.client.post("/mcp", json={"jsonrpc":"2.0", "id":1, "method":"tools/list"}).json()
+        schemas = {tool["name"]: tool["inputSchema"] for tool in catalogue["result"]["tools"]}
+        for name, content in (("send_agent", {"text":"test"}), ("ask_agent", {"question":"test"})):
+            self.assertIn("caller", schemas[name]["required"])
+            for extra in ({}, {"caller":None}, {"caller":32}, {"caller":"old##32"}, {"caller":"%99999"}):
+                with self.subTest(name=name, extra=extra):
+                    result = self.client.post("/mcp", json={"jsonrpc":"2.0", "id":1, "method":"tools/call",
+                        "params":{"name":name, "arguments":dict(content, target="%4", **extra)}}).json()["result"]
+                    self.assertTrue(result["isError"])
+                    self.assertIn("old#32", result["content"][0]["text"])
+        self.assertFalse(self.tmux.sent or self.tmux.keys)
+        self.assertEqual(self.client.get("/api/agents/calls").json()["calls"], [])
+
     def test_mcp_notification_and_invalid_return_requests(self):
         import json
         def send(**options):
@@ -228,7 +258,7 @@ class AgentCallApiTests(unittest.TestCase):
         for options in ({"return_result":True},{"return_result":"false"},{"return_result":True,"submit":False}):
             self.assertTrue(send(**options)["isError"])
         self.assertFalse(self.tmux.sent)
-        reply = send(return_result=False)
+        reply = send(return_result=False, caller="%4")
         self.assertFalse(reply["isError"])
         self.assertFalse(json.loads(reply["content"][0]["text"])["return_result"])
         self.assertEqual(self.tmux.sent, [("%4","fixture notification",True)])

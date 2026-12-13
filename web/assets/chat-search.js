@@ -8,6 +8,64 @@
   let entries = [], cache = new WeakMap(), pattern, activeRange, fallback;
   let observer, scanTimer, inputTimer, refreshTimer;
 
+  // Only index committed, human transcript rows on request. Relay receipts and the
+  // optimistic send queue have their own navigation in this console.
+  const outlinePage = 16;
+  const turnsButton = $('cs-turns');
+  let turns = [], turnStart = 0;
+  function closeOutline() {
+    if (!turnsButton) return;
+    turnsButton.setAttribute('aria-expanded','false');
+    $('cs-outline').hidden = true;
+    $('cs-turn-list').replaceChildren();
+    turns = [];
+  }
+
+  function preview(bubble) {
+    const walker = document.createTreeWalker(bubble,NodeFilter.SHOW_TEXT);
+    let text = '', node;
+    for (let steps=0; steps<32 && text.length<160 && (node=walker.nextNode()); steps++) {
+      text += ' ' + node.data.slice(0,200).replace(/\s+/g,' ').trim();
+    }
+    return text.trim().slice(0,160) || bubble.querySelector('img')?.alt || '附件消息';
+  }
+
+  function showTurns(start) {
+    turnStart = start;
+    const rows = document.createDocumentFragment();
+    const end = Math.min(turns.length,start+outlinePage);
+    for (let i=start; i<end; i++) {
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.dataset.message = turns[i].id;
+      button.textContent = preview(turns[i].bubble);
+      rows.append(button);
+    }
+    $('cs-turn-list').replaceChildren(rows);
+    $('cs-outline').scrollTop = 0;
+    $('cs-newer').hidden = !start;
+    $('cs-older').hidden = end === turns.length;
+    $('cs-turn-count').textContent = turns.length ? (start+1)+'–'+end+' / '+turns.length : '当前记录里没有用户消息';
+  }
+
+  function toggleOutline() {
+    if (!$('cs-outline').hidden) { closeOutline(); return; }
+    // Snapshot the open page. An incoming message cannot move the item under the pointer.
+    turns = Array.from(transcript().querySelectorAll(':scope > article.user:not(.pending) .chat-user-wrap:not(.incoming-relay) > .chat-bubble'),
+      bubble => ({id:bubble.closest('article').dataset.id,bubble})).reverse();
+    $('cs-turns').setAttribute('aria-expanded','true');
+    $('cs-outline').hidden = false;
+    showTurns(0);
+  }
+
+  function syncSearchControls() {
+    if (!turnsButton) return;
+    const typed = !!$('cs-input').value.trim();
+    $('cs-turns').hidden = typed;
+    $('cs-prev').hidden = $('cs-next').hidden = !typed;
+    if (typed && !$('cs-outline').hidden) closeOutline();
+  }
+
   function clearPaint() {
     registry?.delete('cs-hit');
     registry?.delete('cs-current');
@@ -152,6 +210,7 @@
   function search(value) {
     stop();
     query = value.trim();
+    syncSearchControls();
     counter(query ? '查找中…' : '');
     if (!open || !query || !transcript()) return;
     pattern = new RegExp(query.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'giu');
@@ -175,22 +234,47 @@
     $('chat-search').hidden = !next;
     $('chat-search-button')?.setAttribute('aria-pressed', String(next));
     const input = $('cs-input');
+    closeOutline();
+    syncSearchControls();
     if (next) {
       input.focus({preventScroll:true});
       input.select();
     } else {
       stop();
       query = input.value = '';
+      syncSearchControls();
       counter();
     }
+  }
+
+  function bindOutline() {
+    $('cs-turns').onclick = toggleOutline;
+    $('cs-older').onclick = () => { showTurns(turnStart+outlinePage); $('cs-turn-list').firstElementChild?.focus({preventScroll:true}); };
+    $('cs-newer').onclick = () => { showTurns(Math.max(0,turnStart-outlinePage)); $('cs-turn-list').firstElementChild?.focus({preventScroll:true}); };
+    $('cs-turn-list').onclick = event => {
+      const control = event.target.closest('button[data-message]');
+      if (!control) return;
+      const row = transcript().querySelector('article[data-id="'+CSS.escape(control.dataset.message)+'"]');
+      if (!row) { closeOutline(); toggleOutline(); $('cs-turns').focus(); return; }
+      setOpen(false);
+      const scroll = $('scroll');
+      scroll.scrollTop += row.getBoundingClientRect().top-scroll.getBoundingClientRect().top-12;
+      row.tabIndex = -1;
+      row.focus({preventScroll:true});
+    };
+    $('cs-outline').addEventListener('keydown',event => {
+      if (event.key==='Escape') { event.preventDefault(); closeOutline(); $('cs-turns').focus(); }
+    });
   }
 
   function mount() {
     const button = $('chat-search-button'), input = $('cs-input');
     if (!button || button.dataset.bound) return;
     button.dataset.bound = '1';
+    if (turnsButton) bindOutline();
     button.addEventListener('click', () => setOpen(!open));
     input.addEventListener('input', () => {
+      syncSearchControls();
       clearTimeout(inputTimer);
       inputTimer = setTimeout(() => search(input.value), 120);
     });

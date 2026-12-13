@@ -1,3 +1,4 @@
+from html.parser import HTMLParser
 import hashlib
 import json
 import time
@@ -86,6 +87,31 @@ class HomeBoardTests(unittest.TestCase):
         return self.client.post("/api/home/favorites", json={"pane": pane})
 
     # ------------------------------------------------------------------ pages
+    def test_workspace_scripts_and_stylesheets_are_served(self):
+        class Assets(HTMLParser):
+            def handle_starttag(self, tag, attrs):
+                attrs = dict(attrs)
+                if tag == "script":
+                    target, mime = attrs.get("src", ""), "javascript"
+                elif tag == "link" and "stylesheet" in attrs.get("rel", "").split():
+                    target, mime = attrs.get("href", ""), "text/css"
+                else:
+                    return
+                if target.startswith("/assets/"):
+                    resources[target] = mime
+
+        resources = {}
+        for page in ("/", "/grid", "/home"):
+            response = self.client.get(page)
+            self.assertEqual(response.status_code, 200)
+            Assets().feed(response.text)
+        self.assertIn("/assets/home-card-detail.js", resources)
+        for url, mime in resources.items():
+            with self.subTest(url=url):
+                response = self.client.get(url)
+                self.assertEqual(response.status_code, 200)
+                self.assertIn(mime, response.headers["content-type"])
+
     def test_the_home_page_is_served_and_requires_a_login(self):
         anonymous = TestClient(create_app(
             FakeTmux(), password=PASSWORD, session_secret="test-secret",
@@ -237,7 +263,7 @@ class HomeBoardTests(unittest.TestCase):
         self.assertIn("TmuxRecents.setFavorites", shell)
         self.assertIn("tmuxweb:favorites", shell)
         # 三个页面的点击行为不同：控制台切会话、主页跳控制台、多窗口加窗口
-        self.assertIn("onPick: pane => { selectPane(pane);", self.console_surface())
+        self.assertIn("onPick: openSidebarPane,", self.console_surface())
         self.assertIn("onPane:paneId=>{location=consoleUrl(paneId);}", self.client.get("/home").text)
         self.assertIn("onPane: paneId => openPane(paneId)", self.client.get("/grid").text)
 
@@ -366,6 +392,23 @@ class HomeBoardTests(unittest.TestCase):
             self.assertEqual(again.sync_names(), 0)
             again.close()
 
+    def test_workspace_tab_limit_order_retries_and_removals(self):
+        from uuid import uuid4
+        path = "/api/workspace/tabs"
+        def visit(pane):
+            return {"key":uuid4().hex,"visit":pane}
+        ids = [f"%{n}" for n in range(10)]
+        first = visit(ids[0])
+        response = self.client.patch(path,json={"seed":ids,"changes":[first,visit("node~%0")]})
+        self.assertEqual(response.json()["tabs"],[ids[0],*ids[2:],"node~%0"])
+        drop = {"key":uuid4().hex,"remove":[ids[0],"node~%0"]}
+        self.client.patch(path,json={"changes":[drop]})
+        self.client.patch(path,json={"changes":[first]})
+        self.assertEqual(self.client.get(path).json()["tabs"],ids[2:])
+        self.client.patch(path,json={"changes":[{"key":uuid4().hex,"remove":ids[2:]}]})
+        self.assertEqual(self.client.patch(path,json={"seed":ids}).json()["tabs"],[])
+        self.assertEqual(self.client.patch(path,json={"seed":ids*2}).status_code,422)
+
     def test_a_pinned_row_shows_the_favorite_name_when_it_has_no_label_of_its_own(self):
         """钉子区 #6 这种：钉住但没单独改名 → 侧栏要显示收藏处的名字，不要退化成 claude · 0: main · oracle。"""
         self.favourite("%6")
@@ -386,8 +429,8 @@ class HomeBoardTests(unittest.TestCase):
         self.assertIn("return (entry.label || '').trim() || (entry.title || '').trim();", script)
         self.assertIn("nameFor,", script)
         page = self.console_surface("/?pane=%2528")
-        self.assertIn("TmuxRecents.nameFor(id)", page)
-        self.assertIn("const shownTitle=p.custom_name||customName||p.title||p.target;", page)
+        self.assertIn("window.TmuxRecents?.nameFor?.(pane.id)", page)
+        self.assertIn("const shown=paneDisplayName(pane)||pane.target||pane.id;", page)
 
     def test_renaming_a_pin_needs_it_to_be_pinned(self):
         store = HomeStore(":memory:")
@@ -688,7 +731,7 @@ class HomeBoardTests(unittest.TestCase):
                        "$('fav-toggle').onclick"):
             self.assertIn(marker, console)
         # the star follows the selection, so it must be refreshed by selectPane too
-        self.assertIn("syncLiveButton();syncFavButton();", console)
+        self.assertIn("if(searchBtn)searchBtn.disabled=false;syncFavButton();", console)
 
         preview = self.client.get("/preview", params={"pane": "%7"}).text
         for marker in ('id="fav"', "function syncFav", "/api/home/favorites", "paintFav"):

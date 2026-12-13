@@ -16,7 +16,11 @@ for line in sys.stdin:
         assert msg["params"]["clientCapabilities"]["elicitation"] == {"form":{}}
         send(id=ident,result={"protocolVersion":1})
     elif method == "session/new":
-        send(id=ident,result={"sessionId":SID})
+        send(id=ident,result={"sessionId":SID, "modes":{"currentModeId":"default","availableModes":[{"id":"auto"}]}})
+    elif method == "session/set_mode":
+        assert "--auto" in sys.argv and msg["params"] == {"modeId":"auto","sessionId":SID}
+        Path("auto-selected").touch()
+        send(id=ident,result={})
     elif method == "session/prompt":
         Path("prompt.json").write_text(json.dumps(msg["params"]))
         turn = ident

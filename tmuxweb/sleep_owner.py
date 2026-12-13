@@ -1,0 +1,262 @@
+"""Own one native CLI so idle release and exact-session wake preserve its environment."""
+import json
+import os
+from pathlib import Path
+import re
+import select
+import signal
+import socket
+import shutil
+import stat
+import subprocess
+import sys
+import termios
+import tty
+import time
+
+SESSION = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{7,95}")
+LIMIT = 2048
+
+
+RESUME_OPTIONS = {"claude": ("--resume", "-r"), "codex": ("resume",), "kimi": ("--session", "-S")}
+
+
+def without_resume(provider, command):
+    """The launch command without the conversation it was first told to open.
+
+    Only an option followed by a well-formed ID is dropped, wherever it stands;
+    a folder or program path cannot be mistaken for one."""
+    options = RESUME_OPTIONS.get(provider, ())
+    kept, index = [], 0
+    while index < len(command):
+        if (index and command[index] in options and index + 1 < len(command)
+                and SESSION.fullmatch(command[index + 1])):
+            index += 2
+            continue
+        kept.append(command[index])
+        index += 1
+    return kept
+
+
+def tmux_program():
+    configured = os.environ.get("TMUX_BIN") or shutil.which("tmux")
+    if configured:
+        return configured
+    return next((path for path in ("/opt/homebrew/bin/tmux", "/usr/local/bin/tmux", "/usr/bin/tmux")
+                 if os.access(path, os.X_OK)), "tmux")
+
+
+def endpoint(pid):
+    if not re.fullmatch(r"[1-9][0-9]{0,10}", str(pid)):
+        raise ValueError("invalid pane process")
+    directory = Path("/tmp") / f"tmuxweb-sleep-{os.getuid()}"
+    return directory / (str(pid) + ".sock")
+
+
+def exchange(pane, action, *, session="", child=0, activity=None):
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+        sock.settimeout(2)
+        sock.connect(str(endpoint(pane["pane_pid"])))
+        msg = dict(pane=pane["id"], action=action, session=session, child=child, activity=activity)
+        sock.sendall(json.dumps(msg).encode() + b"\n")
+        with sock.makefile("rb") as stream:
+            return json.loads(stream.readline(LIMIT))
+
+
+def supervise(command, resume, pane, root_pid, provider, *, update, can_park):
+    path = endpoint(root_pid)
+    path.parent.mkdir(mode=0o700, exist_ok=True)
+    info = path.parent.lstat()
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+        raise ValueError("unsafe socket directory")
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
+        if path.exists():
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as probe:
+                try:
+                    probe.connect(str(path))
+                except ConnectionRefusedError:
+                    path.unlink()
+                else:
+                    raise RuntimeError("pane already supervised")
+        listener.bind(str(path))
+        try:
+            listener.listen(4)
+            return run_owner(command, resume, pane, provider, listener, update, can_park)
+        finally:
+            path.unlink(missing_ok=True)
+
+
+def run_owner(command, resume, pane, provider, listener, update, can_park):
+    # tmux delivers these to the entire foreground group. The CLI owns their
+    # normal terminal semantics. A caught handler resets to default on exec.
+    for sig in (signal.SIGINT, signal.SIGQUIT):
+        signal.signal(sig, lambda *_: None)
+    interactive = os.isatty(0)
+    def foreground_group():
+        # This supervisor is single-threaded. Hand the native CLI its own
+        # foreground group before exec, including any helper processes it launches.
+        os.setpgrp()
+        if interactive:
+            signal.signal(signal.SIGTTOU, signal.SIG_IGN)
+            os.tcsetpgrp(0, os.getpgrp())
+            signal.signal(signal.SIGTTOU, signal.SIG_DFL)
+    previous_ttou = signal.signal(signal.SIGTTOU, signal.SIG_IGN)
+    child = subprocess.Popen(command, preexec_fn=foreground_group)
+    phase, session, wake_requested = "awake", "", False
+    saved_tty = None
+    retry_at = hold_until = 0.0
+
+    def restore():
+        nonlocal saved_tty
+        if saved_tty is not None:
+            termios.tcsetattr(0, termios.TCSANOW, saved_tty)
+            saved_tty = None
+
+    def wake():
+        nonlocal child, phase, wake_requested, retry_at
+        if time.monotonic() < retry_at:
+            return
+        restore()
+        if interactive:
+            # The pre-sleep welcome box must not certify the next process.
+            os.write(1, b"\x1b[2J\x1b[H")
+        try:
+            suffix = [part.replace("{session_id}", session) for part in resume]
+            # A native /resume may have switched away from the original launch ID.
+            # Replace its existing resume argument instead of sending two IDs.
+            launch = [*without_resume(provider, command), *suffix]
+            child = subprocess.Popen(launch, preexec_fn=foreground_group)
+        except OSError as exc:
+            print(f"自动唤醒失败：{exc}", flush=True)
+            wake_requested = False
+            retry_at = time.monotonic() + 10
+            return
+        phase, wake_requested = "restoring", False
+
+    # A completed child wakes select without polling every idle CLI.
+    reader, writer = socket.socketpair()
+    with reader, writer:
+        writer.setblocking(False)
+        previous_fd = signal.set_wakeup_fd(writer.fileno())
+        handler = signal.signal(signal.SIGCHLD, lambda *_: None)
+        try:
+            while True:
+                code = child.poll()
+                if code is not None and phase == "awake":
+                    return code
+                if code is not None and phase == "restoring":
+                    retry_at = time.monotonic() + 10
+                    phase = "parking"
+                    print("原 CLI 已退出，保留恢复记录，可稍后重试。", flush=True)
+                group_draining = False
+                if code is not None and phase == "parking":
+                    # A descendant that delays shutdown still owns the group.
+                    try:
+                        os.killpg(child.pid, 0)
+                    except ProcessLookupError:
+                        pass
+                    else:
+                        group_draining = True
+                if code is not None and phase == "parking" and not group_draining:
+                    if interactive:
+                        os.tcsetpgrp(0, os.getpgrp())
+                    phase = "asleep"
+                    print("此对话已休眠。打开 Chat 或按键可恢复原会话。", flush=True)
+                    if os.isatty(0):
+                        saved_tty = termios.tcgetattr(0)
+                        tty.setcbreak(0, termios.TCSANOW)
+                    if wake_requested:
+                        wake()
+                inputs = [listener, reader]
+                if phase == "asleep" and os.isatty(0) and time.monotonic() >= retry_at:
+                    inputs.append(0)
+                timeout = 0.25 if group_draining else None
+                if phase == "asleep" and retry_at > time.monotonic():
+                    timeout = max(0, retry_at - time.monotonic())
+                ready = select.select(inputs, [], [], timeout)[0]
+                if reader in ready:
+                    reader.recv(256)
+                if 0 in ready and phase == "asleep":
+                    termios.tcflush(0, termios.TCIFLUSH)
+                    wake()
+                if listener not in ready:
+                    continue
+                conn, _ = listener.accept()
+                with conn:
+                    conn.settimeout(1)
+                    try:
+                        with conn.makefile("rb") as stream:
+                            msg = json.loads(stream.readline(LIMIT))
+                        if not isinstance(msg, dict) or msg.get("pane") != pane:
+                            continue
+                        if msg.get("action") == "input":
+                            hold_until = time.monotonic() + 60
+                            if phase == "parking":
+                                wake_requested = True
+                            elif phase == "asleep":
+                                wake()
+                        if msg.get("action") == "park" and phase == "awake" and child.poll() is None:
+                            sid = msg.get("session")
+                            if (msg.get("child") == child.pid and isinstance(sid, str)
+                                    and SESSION.fullmatch(sid) and time.monotonic() >= hold_until
+                                    and can_park(msg.get("activity"))):
+                                # Publish the exact identity before stopping. A simultaneous visit
+                                # sees either the live child or a wakeable checkpoint.
+                                update(sid)
+                                session, phase = sid, "parking"
+                                os.killpg(child.pid, signal.SIGTERM)
+                        if msg.get("action") == "wake" and msg.get("session") == session:
+                            if phase == "parking":
+                                wake_requested = True
+                            elif phase == "asleep":
+                                wake()
+                        if (msg.get("action") == "ready" and phase == "restoring" and session == msg.get("session")
+                                and child.pid == msg.get("child") and child.poll() is None):
+                            update("")
+                            phase = "awake"
+                        conn.sendall(json.dumps(dict(phase=phase, session=session, child=child.pid,
+                                                     provider=provider)).encode() + b"\n")
+                    except (ValueError, OSError, subprocess.SubprocessError):
+                        continue
+        finally:
+            if interactive:
+                try:
+                    os.tcsetpgrp(0, os.getpgrp())
+                except OSError:
+                    pass
+            restore()
+            signal.signal(signal.SIGTTOU, previous_ttou)
+            signal.set_wakeup_fd(previous_fd)
+            signal.signal(signal.SIGCHLD, handler)
+
+
+def main():
+    provider, template, *command = sys.argv[1:]
+    pane = os.environ["TMUX_PANE"]
+    def tmux(*args):
+        return subprocess.check_output([tmux_program(), *args], text=True, timeout=3).strip()
+    root_pid = tmux("display-message", "-p", "-t", pane, "#{pane_pid}")
+    def update(sid):
+        tmux("set-option", "-p", "-t", pane, "@tmuxweb_sleep", provider + "/" + sid)
+    def can_park(activity):
+        if type(activity) is not int:
+            return False
+        sample = tmux("display-message", "-p", "-t", pane,
+                      "#{pane_pid} #{session_attached} #{window_activity}")
+        return sample == f"{root_pid} 0 {activity}"
+    try:
+        if os.environ.get("TMUXWEB_SLEEP_CONTROLLER"):
+            tmux("set-option", "-p", "-t", pane, "@tmuxweb_sleep_controller", os.environ["TMUXWEB_SLEEP_CONTROLLER"])
+            tmux("set-option", "-p", "-t", pane, "@tmuxweb_sleep_build", os.environ["TMUXWEB_SLEEP_ARCHIVE"])
+        update("")
+        sys.exit(supervise(command, json.loads(template), pane, root_pid, provider,
+                           update=update, can_park=can_park))
+    finally:
+        try:
+            tmux("set-option", "-pu", "-t", pane, "@tmuxweb_sleep")
+        except (OSError, subprocess.SubprocessError):
+            pass
+
+
+if __name__ == "__main__":
+    main()

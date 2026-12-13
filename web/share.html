@@ -1,231 +1,125 @@
 <!doctype html>
-<html lang="zh-CN" data-screen="share">
+<html lang="zh-CN" data-screen="share" data-state="__SHARE_STATE__">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
-<meta name="theme-color" content="#f7f7f5"><meta name="mobile-web-app-capable" content="yes"><meta name="apple-mobile-web-app-capable" content="yes"><meta name="apple-mobile-web-app-status-bar-style" content="default"><meta name="apple-mobile-web-app-title" content="Tmux Chat"><link rel="manifest" href="/manifest.webmanifest"><link rel="icon" href="/assets/app-icon.svg" type="image/svg+xml"><link rel="icon" href="/assets/app-icon-32.png" sizes="32x32" type="image/png"><link rel="apple-touch-icon" href="/assets/app-icon-180.png">
-  
-  <title>__SHARE_TITLE__ · Shared Chat</title>
-  <link rel="stylesheet" href="/assets/image-viewer.css">
-  <script defer src="/assets/image-viewer.js"></script>
+  <meta name="referrer" content="no-referrer">
+  <meta name="theme-color" content="#f4f3ef" media="(prefers-color-scheme: light)">
+  <meta name="theme-color" content="#17171a" media="(prefers-color-scheme: dark)">
+  <link rel="icon" href="/assets/app-icon.svg" type="image/svg+xml"><link rel="icon" href="/assets/app-icon-32.png" sizes="32x32" type="image/png"><link rel="apple-touch-icon" href="/assets/app-icon-180.png">
+  <title>共享内容</title>
   <style>
-    :root{--page:#f7f7f5;--ink:#242421;--muted:#73716b;--line:#dddcd5;--accent:#c96442;--green:#4f9a65;--danger:#b34b43;--card:#fff;--card-hover:#f3f2ed;--bubble:#e9e7df;--line-strong:#cbc9c0;--shimmer:var(--card-hover);--bg:#f7f7f5}*{box-sizing:border-box}html,body{height:100%;margin:0;background:var(--page);color:var(--ink);font:14px/1.55 system-ui,-apple-system,"Segoe UI",sans-serif}body{overflow:hidden}.app{height:100dvh;display:grid;grid-template-rows:58px minmax(0,1fr) 126px}.top{display:flex;align-items:center;justify-content:space-between;padding:0 18px;border-bottom:1px solid var(--line)}.title{min-width:0;font-weight:650;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.badge{flex:none;margin-left:12px;padding:4px 8px;border-radius:999px;background:var(--surface2);color:var(--muted);font-size:11px}.scroll{overflow:auto;padding:22px 0}.messages{width:min(calc(100% - 28px),900px);margin:auto}.message{display:flex;margin-bottom:16px}.message.user{justify-content:flex-end}.bubble{max-width:min(82%,720px);padding:11px 15px;border-radius:17px;background:var(--bubble);white-space:pre-wrap;overflow-wrap:anywhere}.assistant .bubble{max-width:min(94%,820px);background:var(--card);border:1px solid #e1dfd7;white-space:normal}.markdown>*:first-child{margin-top:0}.markdown>*:last-child{margin-bottom:0}.markdown p{margin:0 0 10px}.markdown pre{max-width:100%;overflow:auto;padding:13px;border-radius:10px;background:#272622;color:#f5f4ed;white-space:pre}.markdown code{font-family:ui-monospace,SFMono-Regular,Menlo,monospace}.markdown :not(pre)>code{padding:2px 5px;border-radius:5px;background:var(--surface2,#f4f3ee)}.markdown table{display:block;max-width:100%;overflow-x:auto;border-collapse:collapse;margin:12px 0;font-size:13px}.markdown th,.markdown td{padding:7px 10px;border:1px solid #d1cfc6;text-align:left;vertical-align:top;white-space:normal}.markdown th{background:var(--surface2,#f4f3ee)}.markdown blockquote{margin-left:0;padding-left:13px;border-left:3px solid var(--accent);color:var(--muted)}.pending{font-size:10px;color:var(--muted);margin:3px 7px}.pending.ok{color:var(--green)}.pending.fail{color:var(--danger)}.composer{padding:8px 12px calc(10px + env(safe-area-inset-bottom));border-top:1px solid var(--line)}.card{position:relative;width:min(100%,820px);height:100%;margin:auto;padding:10px 54px 10px 12px;border:1px solid var(--line-strong);border-radius:17px;background:var(--card)}.card textarea{width:100%;height:62px;border:0;outline:0;resize:none;background:transparent;font:16px/1.45 inherit}.send{position:absolute;right:10px;bottom:12px;width:38px;height:38px;border:0;border-radius:50%;background:#292825;color:#fff;font-size:18px}.send:disabled{opacity:.4}.login{position:fixed;inset:0;z-index:10;display:grid;place-items:center;padding:20px;background:var(--page)}.login[hidden]{display:none}.login-card{width:min(100%,380px);padding:24px;border:1px solid var(--line);border-radius:18px;background:var(--card);box-shadow:0 12px 40px #00000012}.login-card h1{margin:0 0 5px;font-size:21px}.login-card p{margin:0 0 18px;color:var(--muted)}.login-card input{width:100%;height:46px;padding:0 12px;border:1px solid var(--line);border-radius:11px;font:16px inherit}.login-card button{width:100%;height:44px;margin-top:10px;border:0;border-radius:11px;background:#292825;color:#fff}.error{min-height:20px;color:var(--danger);font-size:12px}@media(max-width:760px){.app{grid-template-rows:52px minmax(0,1fr) 116px}.top{padding:0 12px}.scroll{padding:14px 0}.messages{width:calc(100% - 22px)}.bubble{max-width:88%;padding:10px 13px}.assistant .bubble{max-width:95%}.composer{padding-left:10px;padding-right:10px}}
-  .screen{margin:0;padding:12px;border:1px solid var(--line,#dddcd5);border-radius:10px;background:var(--card);color:#242421;font:12px/1.5 ui-monospace,SFMono-Regular,Menlo,monospace;white-space:pre-wrap;word-break:break-word;max-height:70vh;overflow:auto}
-.card.readonly{display:grid;place-items:center;padding:10px;color:var(--muted);font-size:13px}.badge.readonly{background:color-mix(in srgb,var(--danger) 12%,var(--card));color:#a3502f}
-
-    /* iOS zooms the page when a field under 16px takes focus and never zooms back out */
-    @media(max-width:760px){input,textarea,select{font-size:16px!important}}
-      .app{grid-template-rows:auto minmax(0,1fr) auto}.top{min-height:58px;flex-wrap:wrap;gap:6px;padding-block:7px}.title{flex:1}.tools,.terminal-keys{display:flex;flex-wrap:wrap;gap:5px;align-items:center}
-    .tools button,.tools select,.terminal-keys button{max-width:100%;min-width:0;min-height:32px;border:1px solid var(--line);border-radius:7px;background:var(--card);color:var(--ink);padding:3px 8px;font:inherit;overflow-wrap:anywhere}
-    .tools{max-width:100%;min-width:0}.tools select{max-width:min(190px,85vw)}.tools button[aria-pressed=true]{border-color:var(--accent)}[hidden]{display:none!important}
-    .terminal-pane{margin:0;padding:12px;white-space:pre;overflow:auto;width:100%;height:100%;color:var(--ink);background:var(--card);font:13px/1.45 ui-monospace,monospace}
-    .terminal-keys{margin:5px auto;max-width:900px;flex-wrap:nowrap;overflow-x:auto;overscroll-behavior-x:contain}.terminal-keys button{flex:none;white-space:nowrap}.composer{min-width:0}.share-note{flex-basis:100%;overflow-wrap:anywhere;font-size:12px;color:var(--muted)}
+    :root{color-scheme:light dark;--page:#f4f3ef;--card:#fff;--ink:#22221f;--muted:#6f6d66;--line:#dcdad2;--field:#fff;
+      --accent:#1f6feb;--accent-ink:#fff;--danger:#b3261e;--shadow:0 18px 50px rgba(30,28,20,.10)}
+    @media(prefers-color-scheme:dark){:root{--page:#17171a;--card:#202024;--ink:#f1f1ee;--muted:#a3a29c;--line:#38383e;--field:#17171a;
+      --accent:#7aa2f7;--accent-ink:#10131c;--danger:#f2a39d;--shadow:0 18px 50px rgba(0,0,0,.45)}}
+    *{box-sizing:border-box}
+    html,body{height:100%;margin:0}
+    body{background:var(--page);color:var(--ink);font:15px/1.55 system-ui,-apple-system,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;-webkit-text-size-adjust:100%}
+    main{min-height:100dvh;display:grid;place-items:center;padding:max(20px,env(safe-area-inset-top)) max(20px,env(safe-area-inset-right)) max(20px,env(safe-area-inset-bottom)) max(20px,env(safe-area-inset-left))}
+    .card{width:min(100%,400px);padding:30px 26px 24px;border:1px solid var(--line);border-radius:18px;background:var(--card);box-shadow:var(--shadow);text-align:center}
+    .mark{width:56px;height:56px;margin:0 auto 14px;display:grid;place-items:center;border-radius:16px;background:color-mix(in srgb,var(--accent) 14%,transparent);color:var(--accent)}
+    .mark svg{width:28px;height:28px;fill:none;stroke:currentColor;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round}
+    [data-state="expired"] .mark,[data-state="missing"] .mark{background:color-mix(in srgb,var(--muted) 16%,transparent);color:var(--muted)}
+    h1{margin:0 0 6px;font-size:21px;font-weight:650;letter-spacing:-.01em}
+    p{margin:0 0 20px;color:var(--muted)}
+    form{text-align:left}
+    label{display:block;margin-bottom:6px;color:var(--muted);font-size:13px}
+    .field{position:relative}
+    input{width:100%;height:48px;padding:0 76px 0 14px;border:1px solid var(--line);border-radius:12px;background:var(--field);color:inherit;font:16px/1 inherit;outline:none}
+    input:focus{border-color:var(--accent);box-shadow:0 0 0 3px color-mix(in srgb,var(--accent) 22%,transparent)}
+    .peek{position:absolute;top:6px;right:6px;height:36px;min-width:60px;padding:0 10px;border:0;border-radius:9px;background:transparent;color:var(--muted);font:13px inherit;cursor:pointer}
+    .peek:hover{color:var(--ink)}
+    .go{display:flex;align-items:center;justify-content:center;gap:8px;width:100%;height:48px;margin-top:14px;border:0;border-radius:12px;background:var(--accent);color:var(--accent-ink);font:600 15px inherit;cursor:pointer}
+    .go:disabled{opacity:.6;cursor:default}
+    .go:focus-visible,.peek:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+    .spin{width:16px;height:16px;border:2px solid currentColor;border-right-color:transparent;border-radius:50%;animation:turn .7s linear infinite}
+    @keyframes turn{to{transform:rotate(360deg)}}
+    @media(prefers-reduced-motion:reduce){.spin{animation-duration:2s}}
+    #error{min-height:20px;margin-top:10px;color:var(--danger);font-size:13px}
+    .foot{margin:18px 0 0;font-size:12px}
+    [hidden]{display:none!important}
+    [data-state="locked"] .ended,[data-state="expired"] .locked,[data-state="missing"] .locked,
+    [data-state="expired"] .is-missing,[data-state="missing"] .is-expired{display:none}
   </style>
-<link rel="stylesheet" href="/assets/theme.css">
-<script src="/assets/theme.js"></script>
 </head>
 <body>
-<div class="app">
-  <header class="top"><div class="title">__SHARE_TITLE__</div><span class="badge">共享会话</span><div class="tools"><button id="finish-import" type="button" hidden></button><button id="copy-relay" type="button" hidden>复制 Relay 导入链接</button><button id="terminal-mode" type="button" aria-pressed="false" hidden>终端</button><button id="choose-model" type="button" hidden>切换模型</button><select id="model-options" aria-label="选择模型" hidden></select></div><div id="share-note" class="share-note" role="status" hidden></div></header>
-  <main class="scroll" id="scroll"><div class="messages" id="messages"></div><pre class="terminal-pane" id="terminal-screen" tabindex="0" aria-label="共享终端" aria-description="Shift 加 Escape 返回终端切换按钮" hidden></pre></main>
-  <section class="composer" id="composer"><div class="terminal-keys" id="terminal-keys" aria-label="终端按键" hidden></div><div class="card"><textarea id="input" placeholder="继续提问…"></textarea><button class="send" id="send">↑</button></div></section>
-</div>
-<div class="login" id="login" hidden><form class="login-card" id="login-form"><h1>访问共享对话</h1><p>输入分享密码后继续查看和提问。</p><input id="password" type="password" autocomplete="current-password" placeholder="分享密码"><button>进入对话</button><div class="error" id="login-error"></div></form></div>
-<script type="module">
-import {marked} from '/share-assets/marked.esm.js';
-(()=>{
-  const slug=__SHARE_SLUG__,initiallyUnlocked=__SHARE_UNLOCKED__,allowInput=__SHARE_ALLOW_INPUT__,$=id=>document.getElementById(id),messages=$('messages'),scroll=$('scroll'),input=$('input'),send=$('send');let lastMtime=null,timer=null,pending=[];
-  const esc=s=>String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
-  marked.use({renderer:{html(token){return esc(String(token&&(token.text!=null?token.text:token.raw)||''));}}});
-  const markdown=text=>marked.parse(String(text==null?'':text),{gfm:true,breaks:false,async:false});
-  const importParams=new URLSearchParams(location.hash.slice(1));
-  const importer=importParams.get('importTo'),nonce=importParams.get('state');
-  if(initiallyUnlocked && importer && /^[a-f0-9]{32}$/.test(nonce||'')){
-    try{
-      const destination=new URL(importer);
-      if(['http:','https:'].includes(destination.protocol) && destination.origin===importer){
-        const finish=$('finish-import');
-        finish.hidden=false;
-        finish.textContent='完成导入到 '+destination.host;
-        finish.onclick=()=>location.replace(destination.origin+'/hosts#verifiedShare='+nonce);
-      }
-    }catch{/* Unrecognized import request; the ordinary share still works. */}
+<main><section class="card">
+  <div class="mark locked" aria-hidden="true"><svg viewBox="0 0 24 24"><rect x="5" y="11" width="14" height="9" rx="2.5"/><path d="M8 11V8a4 4 0 0 1 8 0v3"/></svg></div>
+  <div class="mark ended" aria-hidden="true"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.5"/><path d="M12 7.5V12l3 2"/></svg></div>
+  <div class="locked">
+    <h1>这是一份受保护的分享</h1>
+    <p>输入分享者给你的密码即可查看。</p>
+    <form id="login">
+      <label for="password">分享密码</label>
+      <div class="field">
+        <input id="password" type="password" autocomplete="current-password" autocapitalize="off" autocorrect="off" spellcheck="false" required>
+        <button class="peek" type="button" id="peek" aria-pressed="false">显示</button>
+      </div>
+      <button class="go" id="go"><span class="spin" id="spin" hidden></span><span id="go-text">进入</span></button>
+      <div id="error" role="alert"></div>
+    </form>
+    <p class="foot">密码只发送到这台服务器，用于打开这一个分享。</p>
+  </div>
+  <div class="ended">
+    <h1 class="is-expired">这个分享已经结束</h1>
+    <h1 class="is-missing">找不到这个分享</h1>
+    <p class="is-expired">链接已过期，或被分享者收回。需要继续查看时，请向分享者要一个新的链接。</p>
+    <p class="is-missing">请检查链接是否完整，或向分享者确认。</p>
+  </div>
+</section></main>
+<script>
+(() => {
+  if (document.documentElement.dataset.state !== 'locked') return;
+  const form = document.getElementById('login'), error = document.getElementById('error');
+  const field = document.getElementById('password'), go = document.getElementById('go');
+  const page = location.pathname.replace(/\/$/,'');
+  function busy(on, text) {
+    go.disabled = on;
+    document.getElementById('spin').hidden = !on;
+    document.getElementById('go-text').textContent = text;
   }
-  const copyRelay=$('copy-relay');
-  copyRelay.hidden=!(initiallyUnlocked && __SHARE_CHAT__ && location.protocol==='https:');
-  copyRelay.onclick=async()=>{
-    try{
-      const response=await fetch('/share/'+slug+'/api/relay-key',{method:'POST',cache:'no-store'});
-      if(!response.ok)throw new Error('无法取得 Relay 凭证（'+response.status+'）');
-      const {key}=await response.json();
-      const url=location.origin+'/share/'+slug+'#relay='+key;
-      if(!navigator.clipboard?.writeText){prompt('复制导入链接（含此分享的访问凭证）',url);return;}
-      try{await navigator.clipboard.writeText(url);note('已复制，可在自己的服务器管理页导入');}
-      catch{prompt('复制导入链接（含此分享的访问凭证）',url);}
-    }catch(error){note(error.message);}
+  // The unlock cookie is SameSite=Strict, so a link followed from another site arrives without
+  // it. Ask again from this page: when the share is already unlocked, show it in place, which
+  // keeps the address and its #fragment as they are.
+  async function enter() {
+    const response = await fetch(location.pathname + location.search,{cache:'no-store'});
+    if (!response.headers.get('X-Share-Unlocked')) return false;
+    const html = await response.text();
+    document.open();
+    document.write(html);
+    document.close();
+    return true;
+  }
+  enter().catch(() => {});
+  document.getElementById('peek').onclick = event => {
+    const shown = field.type === 'text';
+    field.type = shown ? 'password' : 'text';
+    event.currentTarget.textContent = shown ? '显示' : '隐藏';
+    event.currentTarget.setAttribute('aria-pressed',String(!shown));
+    field.focus();
   };
-  const allowModel=__SHARE_MODEL__,allowTerminal=__SHARE_TERMINAL__;
-  const screen=$('terminal-screen'),modeButton=$('terminal-mode'),modelButton=$('choose-model'),modelOptions=$('model-options');
-  let terminalMode=false,generation=0,keys=Promise.resolve(),lastMessages=[],signature='';
-  function note(text){$('share-note').textContent=text;$('share-note').hidden=!text;}
-  async function sharedApi(action,body){
-    const r=await fetch('/share/'+encodeURIComponent(slug)+'/api/'+action,body===undefined?{cache:'no-store'}:
-      {method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
-    const d=await r.json();
-    if(!r.ok){if(r.status===401)$('login').hidden=false;throw Object.assign(new Error(d.detail||'读取失败'),{status:r.status});}
-    return d;
-  }
-  function setMode(on){
-    clearTimeout(timer);generation++;terminalMode=on;modeButton.setAttribute('aria-pressed',String(on));
-    modeButton.textContent=on?'返回聊天':'终端';messages.hidden=on;screen.hidden=!on;
-    if(allowInput)$('terminal-keys').hidden=!on;
-    note('');lastMtime=null;signature='';input.placeholder=on?'输入到此窗格…':'继续提问…';
-    if(on){screen.textContent='正在读取终端…';screen.focus();}refresh();
-  }
-  modeButton.hidden=!allowTerminal;modeButton.onclick=()=>setMode(!terminalMode);
-  modelButton.hidden=!allowModel;
-  modelButton.onclick=async()=>{
-    if(!modelOptions.hidden){modelOptions.hidden=true;return;}
-    modelButton.disabled=true;note('');
-    try{
-      const d=await sharedApi('models');modelOptions.replaceChildren(new Option('选择模型',''));
-      const append=(model,provider)=>modelOptions.add(new Option((provider?provider+' · ':'')+model,JSON.stringify({model,provider})));
-      if(!d.picker_only){
-        if(d.groups.length){for(const group of d.groups)for(const model of group.models)append(model,group.provider);}
-        else for(const model of d.presets)append(model,'');
-      }
-      if(allowTerminal&&allowInput)modelOptions.add(new Option('打开原生模型菜单',JSON.stringify({model:''})));
-      if(modelOptions.length===1)note('此会话没有可直接选择的模型。原生菜单需要终端和输入权限。');
-      else{modelOptions.hidden=false;modelOptions.focus();if(d.current)note('当前模型 · '+d.current);}
-    }catch(error){note(error.message);}finally{modelButton.disabled=false;}
-  };
-  modelOptions.onchange=async()=>{
-    if(!modelOptions.value)return;
-    const choice=JSON.parse(modelOptions.value);modelOptions.disabled=true;
-    try{await sharedApi('model',choice);modelOptions.hidden=true;if(!choice.model)setMode(true);else note('已发送模型切换命令 · '+choice.model);}
-    catch(error){note(error.message);}finally{modelOptions.disabled=false;modelOptions.selectedIndex=0;}
-  };
-  const keyMap={ArrowUp:'Up',ArrowDown:'Down',ArrowLeft:'Left',ArrowRight:'Right',Enter:'Enter',Escape:'Escape',Tab:'Tab',' ':'Space'};
-  function sendKey(key){const active=generation;keys=keys.then(async()=>{
-    if(!terminalMode||active!==generation)return;
-    try{await sharedApi('terminal/key',{key});}catch(error){note(error.message);}
-  });}
-  if(allowInput&&allowTerminal){
-    for(const [label,key] of [['↑','Up'],['↓','Down'],['←','Left'],['→','Right'],['Tab','Tab'],['Esc','Escape'],['Enter','Enter']]){
-      const b=document.createElement('button');b.type='button';b.textContent=label;b.onclick=()=>sendKey(key);$('terminal-keys').append(b);
-    }
-    screen.onkeydown=e=>{
-      if(e.shiftKey&&e.key==='Escape'){e.preventDefault();modeButton.focus();return;}
-      if(e.isComposing||e.altKey||e.metaKey)return;
-      const key=e.ctrlKey?(['c','d','q','u'].includes(e.key)?'C-'+e.key:null):
-        e.key==='Tab'?(e.shiftKey?'BTab':'Tab'):keyMap[e.key]||(/^[A-Za-z0-9]$/.test(e.key)?e.key:null);
-      if(key){e.preventDefault();sendKey(key);}
-    };
-  }
-  function setScreenMode(){const field=document.getElementById('input');
-    if(field)field.placeholder='在终端中输入…';}
-  function renderScreen(text){messages.innerHTML=`<article class="message assistant"><div><pre class="screen">${esc(text||'')}</pre></div></article>`;scroll.scrollTop=scroll.scrollHeight;}
-  function render(list){
-    const rows=list.concat(pending.map(p=>({...p,role:'user'}))).slice(-500);
-    // Keep every message; large tables can otherwise exhaust the page's DOM budget.
-    let richBudget=8500;
-    messages.innerHTML=rows.map(m=>{
-      const role=m.role==='assistant'?'assistant':'user';
-      let body=esc(m.text||'');
-      if(role==='assistant' && richBudget>0){
-        const html=markdown(m.text),elements=(html.match(/<[a-z][^>]*>/gi)||[]).length;
-        if(elements<=richBudget){body=html;richBudget-=elements;}
-      }
-      const status=m.status?'<div class="pending '+pendingClass(m.status)+'">'+esc(m.status)+'</div>':'';
-      return '<article class="message '+role+'"><div><div class="bubble '+(role==='assistant'?'markdown':'')+'">'+body+'</div>'+status+'</div></article>';
-    }).join('');scroll.scrollTop=scroll.scrollHeight;
-  }
-  function changedPermissions(d){
-    return d && (Boolean(d.allow_input)!==allowInput||Boolean(d.allow_model_switch)!==allowModel||Boolean(d.allow_terminal)!==allowTerminal);
-  }
-  async function refresh(){
-    const active=generation;
-    try{
-      const d=await sharedApi(terminalMode?'terminal':'transcript?limit=500&sig='+encodeURIComponent(signature));
-      if(active!==generation)return;
-      if(changedPermissions(d.permissions)){location.reload();return;}
-      if(d.unchanged){timer=setTimeout(refresh,1000);return;}
-      const changed=Boolean(d.signature&&d.signature!==signature);
-      signature=d.signature||'';
-      applyResend(d);
-      if(terminalMode){if(screen.textContent!==d.content)screen.textContent=d.content||'';}
-      else if(d.mode==='screen'){setScreenMode();if(d.mtime!==lastMtime){lastMtime=d.mtime;renderScreen(d.content);}}
-      else{if(changed||d.mtime!==lastMtime||lastMtime==null){lastMtime=d.mtime;lastMessages=d.messages||[];
-        pending=pending.filter(p=>!lastMessages.some(m=>m.role==='user'&&String(m.text).includes(p.text)));render(lastMessages);}}
-      timer=setTimeout(refresh,1000);
-    }catch(e){
-      if(active!==generation)return;
-      if(e.status===403){try{if(changedPermissions(await sharedApi('meta'))){location.reload();return;}}catch{}}
-      if([401,403,409,410].includes(e.status)){note(e.message);screen.textContent='';messages.replaceChildren();return;}
-      note(e.message);timer=setTimeout(refresh,2500);
-    }
-  }
-  // 和主页同一份映射：后台重试的终态 → 待发送项该变成什么。
-  function resendAction(resend){
-    if(!resend||!resend.status)return null;
-    if(resend.status==='submitted')return 'sent';
-    if(resend.status==='failed'||resend.status==='superseded')return 'failed';
-    return null;
-  }
-  function applyResend(d){
-    const action=resendAction(d&&d.resend);
-    if(!action||d.mode==='screen')return;
-    let changed=false;
-    for(const item of pending){
-      if(item.status!=='正在重试提交…')continue;
-      item.status=action==='failed'?'已粘贴但未提交':'已发送 ✓';
-      changed=true;
-    }
-    if(changed)render(d.messages||[]);
-  }
-  function inputResultText(result){return result&&result.status==='pasted_not_submitted'?'已粘贴但未提交':result&&(result.status==='retrying'||result.retrying)?'正在重试提交…':'已发送 ✓';}
-  function pendingClass(s){return s==='已发送 ✓'?'ok':(s==='发送失败'||s==='已粘贴但未提交')?'fail':'';}
-  async function sendMessage(){
-    if(!allowInput||send.disabled)return;
-    const text=input.value;
-    if(!text.trim())return;
-    const terminal=terminalMode,active=generation;
-    input.value='';send.disabled=true;
-    const item={text,status:'发送中 …'};
-    if(!terminal){pending.push(item);render(lastMessages);}
-    try{
-      let result;
-      if(terminal){
-        const write=keys.then(()=>{
-          if(active!==generation)throw new Error('已离开终端');
-          return sharedApi('terminal/input',{text,submit:true});
-        });
-        keys=write.catch(()=>{});
-        result=await write;
-        note(inputResultText(result));
-      }else result=await sharedApi('input',{text,submit:true});
-      item.status=inputResultText(result);
-    }catch(e){item.status='发送失败';note(e.message);if(!input.value)input.value=text;}
-    finally{send.disabled=false;if(!terminal)render(lastMessages);}
-  }
-  $('login-form').onsubmit=async event=>{
+  form.onsubmit = async event => {
     event.preventDefault();
-    const button=$('login-form').querySelector('button');
-    button.disabled=true;
-    try{
-      const body=new URLSearchParams({password:$('password').value});
-      const r=await fetch('/share/'+slug+'/login',{method:'POST',body,redirect:'manual'});
-      if(r.type==='opaqueredirect'||r.ok){location.reload();return;}
-      $('login-error').textContent=r.status===401?'分享密码错误':r.status===429?'尝试过多，请稍后重试':'无法解锁分享（'+r.status+'）';
-    }catch{$('login-error').textContent='无法连接分享服务器';}
-    finally{button.disabled=false;}
+    error.textContent = '';
+    busy(true,'正在进入…');
+    try {
+      const body = new URLSearchParams({password:field.value});
+      const response = await fetch(page + '/login',{method:'POST',body,redirect:'manual'});
+      if (response.type === 'opaqueredirect' || response.ok) {
+        if (!await enter()) location.reload();
+        return;
+      }
+      error.textContent = response.status === 401 ? '密码不对，再试一次。'
+        : response.status === 429 ? '尝试次数太多，请稍等一会儿再试。'
+        : response.status === 410 || response.status === 404 ? '这个分享已经结束。'
+        : '暂时无法打开（' + response.status + '），请稍后再试。';
+      field.select();
+    } catch {
+      error.textContent = '连不上服务器，请检查网络后再试。';
+    }
+    busy(false,'进入');
   };
-  send.onclick=sendMessage;input.onkeydown=e=>{if(e.key==='Enter'&&!e.shiftKey&&!e.isComposing&&matchMedia('(min-width:761px)').matches){e.preventDefault();sendMessage();}};if(!allowInput){const composer=$('composer');if(composer)composer.innerHTML='<div class="card readonly">此分享未开放文字输入。</div>';const badge=document.querySelector('.badge');if(badge){badge.textContent=allowModel?'可切换模型':'只读';if(!allowModel)badge.classList.add('readonly');}input.disabled=true;send.disabled=true;}
-if(!initiallyUnlocked){
-  $('login').hidden=false;
-  // A cross-site navigation omits the Strict share cookie. A same-origin request can see it.
-  fetch('/share/'+slug+'/api/meta',{cache:'no-store'}).then(r=>{if(r.ok)location.reload();}).catch(()=>{});
-}else refresh();
 })();
 </script>
 </body>

@@ -23,6 +23,9 @@
 
   let onJump = null;
   let activity;
+  let paneLabel = id => id;
+  let visit = 0;
+  let pageController = null;
   let timer = null;
   let cursor = null;
   let loading = false;
@@ -65,22 +68,27 @@
     return [title, body].filter(Boolean).join(' — ') || String(prompt.kind || '等你回答');
   }
 
-  function itemHtml(item) {
-    const summary = item.summary || menuSummary(item);
-    const when = formatWhen((item.created_at || 0) * 1000);
+  function itemHtml(item, key) {
+    const title = item.title || '等你回答';
+    const full = item.summary || menuSummary(item);
+    const summary = full === title ? '' : full.startsWith(title + ' — ') ? full.slice(title.length + 3) : full;
+    const date = new Date(Number(item.created_at) * 1000);
+    const when = item.created_at && Number.isFinite(date.getTime()) ?
+      '<time datetime="' + date.toISOString() + '" title="' + esc(date.toLocaleString()) + '">' + esc(formatWhen(date.getTime())) + '</time>' : '';
     const classes = ['inbox-item'];
     if (!item.read_at) classes.push('unread');
     if (!item.pane_alive) classes.push('closed');
     const status = !item.pane_alive ? '<span class="inbox-closed">该 pane 已关闭</span>'
       : (item.resolved_at ? '<span class="inbox-resolved">已解决</span>' : '');
     return '<button type="button" class="' + classes.join(' ') + '"'
+      + (key ? ' data-inbox-key="' + esc(key) + '"' : '')
       + ' data-id="' + esc(item.id) + '" data-pane="' + esc(item.pane_id) + '"'
       + ' data-revision="' + esc(item.revision || '') + '"'
       + ' data-alive="' + (item.pane_alive ? '1' : '0') + '">'
       + '<span class="inbox-dot" aria-hidden="true"></span>'
-      + '<span class="inbox-main"><span class="inbox-title">' + esc(item.title || '等你回答') + '</span>'
-      + '<span class="inbox-summary">' + esc(summary) + '</span>'
-      + '<span class="inbox-meta">' + esc(item.pane_id || '') + ' · ' + esc(when) + ' ' + status + '</span>'
+      + '<span class="inbox-main"><span class="inbox-title">' + esc(title) + '</span>'
+      + (summary ? '<span class="inbox-summary">' + esc(summary) + '</span>' : '')
+      + '<span class="inbox-meta">' + [esc(paneLabel(item.pane_id)),when].filter(Boolean).join(' · ') + ' ' + status + '</span>'
       + '<span class="inbox-note" hidden></span></span></button>';
   }
 
@@ -111,9 +119,8 @@
     node.hidden = !text;
   }
 
-  async function api(path, options) {
-    const controller = typeof AbortController !== 'undefined'
-      ? new AbortController() : null;
+  async function api(path, options, requestController) {
+    const controller = requestController || (typeof AbortController !== 'undefined' ? new AbortController() : null);
     const timer = controller ? setTimeout(() => controller.abort(), API_TIMEOUT_MS) : 0;
     try {
       const response = await fetch(path, Object.assign(
@@ -162,6 +169,9 @@
   let states = [];
   let pendingPanes = new Set();
   let activityMarkup = '';
+  const activityPages = new Map();
+  let pendingMarkup = new Map();
+  let pressedRequest = null;
   const acknowledged = new Map();
   const marking = new Set();
 
@@ -175,16 +185,42 @@
       else if (pane.status === 'busy' && ['session', 'script'].includes(pane.status_source)) working.push(pane);
     }
     done.sort((a,b) => b.finished_at - a.finished_at);
-    const sections = [['完成未读', done], ['工作中', working]];
-    const html = sections.filter(([, panes]) => panes.length).map(([name, panes]) =>
-      '<h3>' + name + '</h3>' + panes.map(pane => itemHtml({
+    const sections = [['done','完成未读',done],['working','工作中',working]];
+    const html = sections.filter(([, ,panes]) => panes.length).map(([type,name,panes]) => {
+      const last = Math.ceil(panes.length / PAGE) - 1;
+      const page = Math.min(last,activityPages.get(type) || 0);
+      activityPages.set(type,page);
+      const rows = panes.slice(page * PAGE,(page + 1) * PAGE).map(pane => itemHtml({
         pane_id:pane.id, pane_alive:true, title:pane.title || pane.target || pane.id,
-        summary:pane.provider, created_at:name === '完成未读' ? pane.finished_at : 0,
-        read_at:name === '工作中' ? 1 : null
-      })).join('')).join('');
-    if (html !== activityMarkup) box.innerHTML = activityMarkup = html;
+        summary:pane.provider, created_at:type === 'done' ? pane.finished_at : 0,
+        read_at:type === 'working' ? 1 : null
+      })).join('');
+      const controls = last ? '<nav class="inbox-pages" aria-label="' + name + '分页">' +
+        resultPageButton(type,-1,name,'上一页',page === 0) + '<small>' + (page+1) + ' / ' + (last+1) + '</small>' +
+        resultPageButton(type,1,name,'下一页',page === last) + '</nav>' : '';
+      return '<section><h3>' + name + ' <small>' + panes.length + '</small></h3>' + rows + controls + '</section>';
+    }).join('');
+    if (html !== activityMarkup) {
+      const focus = box.contains(document.activeElement) ? document.activeElement : null;
+      box.innerHTML = activityMarkup = html;
+      if (focus) {
+        let next = [...box.querySelectorAll('[data-pane]')].find(n => n.dataset.pane === focus.dataset.pane);
+        if (focus.dataset.resultPage) {
+          const button = [...box.querySelectorAll('[data-result-page]')].find(n =>
+            n.dataset.resultPage === focus.dataset.resultPage && n.dataset.step === focus.dataset.step);
+          next = button?.disabled ? button.parentElement.querySelector('button:enabled') : button;
+        }
+        (next || drawer().querySelector('[data-inbox-tab="results"]')).focus({preventScroll:true});
+      }
+    }
     document.getElementById('inbox-pending-title').hidden = !pendingPanes.size;
+    if (!document.getElementById('inbox-state').hidden) return;
     document.getElementById('inbox-empty').hidden = !!pendingPanes.size;
+  }
+
+  function resultPageButton(type,step,name,caption,disabled) {
+    return '<button type="button" data-result-page="' + type + '" data-step="' + step +
+      '" aria-label="' + name + ' · ' + caption + '"' + (disabled ? ' disabled' : '') + '>' + caption + '</button>';
   }
 
   function setStates(panes) {
@@ -216,42 +252,87 @@
     else loadPage(null);
   }
 
+  function renderPending(box, items, append) {
+    const next = new Map();
+    for (const item of items) {
+      const requests = item.requests?.length ? item.requests.map(r => ({...item,...r,summary:''})) : [item];
+      for (const row of requests) {
+        // A live request can first arrive without a persisted inbox ID.
+        const key = JSON.stringify([row.pane_id, row.request_id || '', row.revision || '', row.request_id ? '' : row.id]);
+        if (!next.has(key) && !(append && pendingMarkup.has(key))) next.set(key, itemHtml(row, key));
+      }
+    }
+    if (append) {
+      box.insertAdjacentHTML('beforeend', [...next.values()].join(''));
+      for (const [key, html] of next) pendingMarkup.set(key, html);
+      return;
+    }
+    if (!box.firstElementChild) {
+      box.innerHTML = [...next.values()].join('');
+      pendingMarkup = next;
+      return;
+    }
+    // Keep the exact hit target for a pointer or Space held across a sibling refresh.
+    const rows = new Map([...box.children].map(row => [row.dataset.inboxKey, row]));
+    const focused = box.contains(document.activeElement) ? document.activeElement.closest('[data-inbox-key]') : null;
+    for (const [key, row] of rows) if (!next.has(key)) row.remove();
+    let anchor = box.firstElementChild;
+    for (const [key, html] of next) {
+      let row = rows.get(key);
+      if (!row || pendingMarkup.get(key) !== html) {
+        const template = document.createElement('template');
+        template.innerHTML = html;
+        const fresh = template.content.firstElementChild;
+        if (!row) row = fresh;
+        else {
+          row.className = fresh.className;
+          row.dataset.id = fresh.dataset.id;
+          row.dataset.alive = fresh.dataset.alive;
+          for (const selector of ['.inbox-title','.inbox-summary','.inbox-meta']) {
+            const old = row.querySelector(selector), updated = fresh.querySelector(selector);
+            if (!updated) old?.remove();
+            else if (!old) row.querySelector('.inbox-meta').before(updated);
+            else if (!old.isEqualNode(updated)) old.replaceWith(updated);
+          }
+        }
+      }
+      if (row !== anchor) box.insertBefore(row, anchor);
+      anchor = row.nextElementSibling;
+    }
+    pendingMarkup = next;
+    if (focused && document.activeElement !== focused) {
+      (focused.isConnected ? focused : drawer().querySelector('[data-inbox-tab="pending"]')).focus({preventScroll:true});
+    }
+  }
+
   async function loadPage(before) {
     if (loading) return;
     const box = list();
     if (!box) return;
     loading = true;
+    const currentVisit = visit;
+    pageController = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    const retry = document.getElementById('inbox-retry');
+    if (retry) retry.hidden = true;
     setStatus('载入中…');
-    if (!before) {
+    if (!before && !box.firstElementChild) {
       const empty = document.getElementById('inbox-empty');
       if (empty) empty.hidden = true;
       setBodyState('载入中…');
     }
     try {
       const query = '?limit=' + PAGE + (before ? '&before=' + encodeURIComponent(before) : '');
-      const data = await api('/api/needs-you/inbox' + query);
+      const data = await api('/api/needs-you/inbox' + query, {}, pageController);
+      if (currentVisit !== visit) return;
       clearTimeout(formRetry);
       if (!before && opened && data.refresh_requests) {
         formRetry = setTimeout(() => { if (opened && !document.hidden) loadPage(null); }, 1500);
       }
-      if (!before) { box.innerHTML = ''; pendingPanes.clear(); }
+      if (!before) pendingPanes.clear();
       for (const item of data.items || []) pendingPanes.add(item.pane_id);
       const empty = document.getElementById('inbox-empty');
-      const seen = new Set();
-      const html = (data.items || []).flatMap(item => {
-        if (!item.requests?.length) return [itemHtml(item)];
-        return item.requests.flatMap(request => {
-          if (seen.has(request.revision)) return [];
-          seen.add(request.revision);
-          return [itemHtml({...item,...request,summary:''})];
-        });
-      }).join('');
-      if (!before && !(data.items || []).length) {
-        if (empty) empty.hidden = false;
-      } else if (empty) {
-        empty.hidden = true;
-      }
-      box.insertAdjacentHTML('beforeend', html);
+      if (empty) empty.hidden = !!(before || data.items?.length);
+      renderPending(box, data.items || [], !!before);
       cursor = data.next_cursor || null;
       const more = document.getElementById('inbox-more');
       if (more) more.hidden = !cursor;
@@ -262,14 +343,19 @@
       setStatus('');
       renderActivity();
     } catch (error) {
+      if (currentVisit !== visit) return;
+      if (retry && !before) retry.hidden = false;
       setStatus('没载入：' + error.message);
       // 翻页失败列表里已有内容，正文区不用再写一遍；首屏失败必须写在这里。
       if (!before) setBodyState('没载入：' + error.message);
     } finally {
-      loading = false;
-      if (reloadPending) {
-        reloadPending = false;
-        if (opened) loadPage(null);
+      if (currentVisit === visit) {
+        pageController = null;
+        loading = false;
+        if (reloadPending) {
+          reloadPending = false;
+          if (opened) loadPage(null);
+        }
       }
     }
   }
@@ -277,10 +363,12 @@
   // 打开即标已读（Open WebUI /inbox/open 的语义），但只管发、不等：
   // 标已读挂住不能挡着看列表，失败不挡着看列表，角标下一轮轮询再对。
   async function markRead() {
+    const currentVisit = visit;
     try {
       const request = ++countRequest;
       const data = await api('/api/needs-you/inbox/open', {method: 'POST'});
       if (request === countRequest) setBadge(data.count);
+      if (currentVisit !== visit) return;
       readMarked = true;
       clearUnreadDots();
     } catch (_error) {
@@ -288,29 +376,57 @@
     }
   }
 
+  function placeDrawer() {
+    const node = drawer();
+    if (!opened || !node?.showModal) return;
+    // The CSS hides the backdrop when the drawer fits beside the chat.
+    const modal = getComputedStyle(backdrop()).display !== 'none';
+    if (node.open && node.matches(':modal') === modal) return;
+    const focused = node.contains(document.activeElement) ? document.activeElement : null;
+    if (node.open) node.close();
+    if (modal) node.showModal();
+    else node.show();
+    (focused || node.querySelector('[aria-pressed="true"]'))?.focus({preventScroll:true});
+  }
+
   async function open() {
     const node = drawer();
-    if (!node) return;
+    if (!node || opened) return;
+    visit++;
     opened = true;
     node.hidden = false;
     const shade = backdrop();
     if (shade) shade.hidden = false;
+    placeDrawer();
     // 标已读和拉列表并行：以前先 await 标已读再拉列表，手机网络一抖、
     // 标已读请求挂住，列表就永远不拉，抽屉只有静态标题栏。
     activity?.open();
     cursor = null;
+    activityPages.clear();
+    pendingMarkup.clear();
+    pressedRequest = null;
+    if (list()) list().innerHTML = '';
+    pendingPanes.clear();
+    const more = document.getElementById('inbox-more');
+    if (more) more.hidden = true;
     readMarked = false;
     markRead();
     await loadPage(null);
   }
 
   function close() {
+    if (!opened) return;
+    visit++;
+    opened = false;
     clearTimeout(formRetry);
+    pageController?.abort();
+    pageController = null;
+    loading = reloadPending = false;
     const node = drawer();
+    if (node?.open) node.close();
     if (node) node.hidden = true;
     const shade = backdrop();
     if (shade) shade.hidden = true;
-    opened = false;
     activity?.close();
   }
 
@@ -334,9 +450,21 @@
 
   function start(options) {
     onJump = (options && options.onJump) || null;
+    paneLabel = options?.label || (id => id);
     if(options?.api && document.getElementById('inbox-result-section')){
       activity=window.TmuxRelayActivity?.mount({...options,close});
     }
+    const node = drawer();
+    node?.addEventListener('cancel', event => { event.preventDefault(); close(); });
+    node?.addEventListener('click', event => {
+      if (event.target !== node || !node.matches(':modal')) return;
+      const r = node.getBoundingClientRect();
+      if (event.clientX < r.left || event.clientX > r.right || event.clientY < r.top || event.clientY > r.bottom) close();
+    });
+    window.matchMedia?.('(min-width:1180px)').addEventListener('change', placeDrawer);
+    document.addEventListener('tmuxweb:theme', placeDrawer);
+    const retry = document.getElementById('inbox-retry');
+    if (retry) retry.onclick = () => loadPage(null);
     const button = document.getElementById('inbox-button');
     if (button) button.onclick = () => { if (opened) close(); else open(); };
     const closeButton = document.getElementById('inbox-close');
@@ -346,10 +474,31 @@
     const more = document.getElementById('inbox-more');
     if (more) more.onclick = () => loadPage(cursor);
     const box = list();
-    if (box) box.addEventListener('click', onListClick);
-    document.getElementById('inbox-activity')?.addEventListener('click', onListClick);
+    box?.addEventListener('pointerdown', event => {
+      if (event.isPrimary) pressedRequest = event.target.closest('[data-inbox-key]')?.dataset.inboxKey;
+    });
+    box?.addEventListener('click', event => {
+      const key = pressedRequest;
+      pressedRequest = null;
+      const target = event.target.closest('[data-inbox-key]');
+      // A touch browser may synthesize click on the replacement under the finger.
+      if (event.detail && key && target?.dataset.inboxKey !== key) {
+        if (target && document.activeElement === target) {
+          drawer().querySelector('[data-inbox-tab="pending"]').focus({preventScroll:true});
+        }
+        return;
+      }
+      onListClick(event);
+    });
+    document.getElementById('inbox-activity')?.addEventListener('click', event => {
+      const button = event.target.closest('[data-result-page]');
+      if (!button) { onListClick(event); return; }
+      const type = button.dataset.resultPage;
+      activityPages.set(type,(activityPages.get(type) || 0) + Number(button.dataset.step));
+      renderActivity();
+    });
     document.addEventListener('keydown', event => {
-      if (event.key === 'Escape' && opened) close();
+      if (event.key === 'Escape' && opened && (!node?.open || node.contains(event.target))) close();
     });
     if (timer) clearInterval(timer);
     timer = setInterval(refreshCount, COUNT_MS);

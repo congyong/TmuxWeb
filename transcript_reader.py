@@ -551,6 +551,24 @@ def question_record(call_id, arguments, timestamp):
     return None
 
 
+def _token_count(value):
+    if value >= 1_000_000:
+        return "%.1fM" % (value / 1_000_000)
+    return "%dk" % round(value / 1000) if value >= 1000 else str(value)
+
+
+def compaction_record(key, timestamp, before=None, after=None, *, automatic=False, running=False):
+    """A divider row: the harness summarised the conversation here. Earlier messages stay in the file,
+    so Chat keeps showing them; the row says the agent itself no longer sees them in full."""
+    text = "正在压缩上下文…" if running else "上下文已自动压缩" if automatic else "上下文已压缩"
+    if not running and type(before) is int and type(after) is int and before > after > 0:
+        text += " · %s → %s tokens" % (_token_count(before), _token_count(after))
+    return {"id": "compaction:%s" % key, "role": "status", "kind": "compaction", "text": text, "timestamp": timestamp}
+
+
+CLAUDE_COMMAND = re.compile(r"<command-name>(/[^<\s]{1,64})</command-name>(?:.*?<command-args>(.*?)</command-args>)?", re.S)
+
+
 def parse_claude(lines, limit, session_id="", mtime=0):
     """Parse Claude Code JSONL. ``lines`` must be newest-first."""
     max_records = limit_cap(limit)
@@ -566,6 +584,14 @@ def parse_claude(lines, limit, session_id="", mtime=0):
         uuid = event.get("uuid")
         if event.get("isCompactSummary"):
             continue
+        if role == "system" and event.get("subtype") == "compact_boundary":
+            meta = event.get("compactMetadata") if isinstance(event.get("compactMetadata"), dict) else {}
+            record = compaction_record(uuid or event.get("timestamp"), event.get("timestamp"), meta.get("preTokens"),
+                                       meta.get("postTokens"), automatic=meta.get("trigger") == "auto")
+            if record["id"] not in seen:
+                seen.add(record["id"])
+                records.append(record)
+            continue
         if role not in ("user", "assistant") or not uuid or uuid in seen:
             continue
         content = (event.get("message") or {}).get("content")
@@ -578,6 +604,11 @@ def parse_claude(lines, limit, session_id="", mtime=0):
                         seen.add(record["id"])
                         batch.append(record)
         text = content_text(content, ("text",))
+        if role == "user" and text and text.startswith("<command-name>"):
+            # A slash command is stored wrapped in tags; show what the person typed.
+            command = CLAUDE_COMMAND.match(text)
+            if command:
+                text = (command[1] + " " + (command[2] or "").strip()).strip()
         if text and not text.startswith(CLAUDE_SKIP_PREFIXES):
             final = role == "assistant" and event["message"].get("stop_reason") == "end_turn"
             batch.insert(0, {"id": uuid, "role": role, "text": text, "timestamp": event.get("timestamp"),
@@ -799,6 +830,7 @@ def parse_kimi(lines, limit, session_id="", mtime=0):
     step_parts: dict[str, list[str]] = {}
     step_time: dict[str, float] = {}
     step_order: list[str] = []
+    compaction_done = False
 
     for line in lines:
         try:
@@ -806,6 +838,18 @@ def parse_kimi(lines, limit, session_id="", mtime=0):
         except ValueError:
             continue
         kind = event.get("type")
+        if kind == "full_compaction.complete":
+            compaction_done = True
+            continue
+        if kind == "full_compaction.begin":
+            # Newest-first: a finished compaction met its "complete" already. One still
+            # running is the last thing in the file; an abandoned one has chat after it.
+            if compaction_done or not (items or step_parts):
+                add(compaction_record(event.get("time"), _kimi_time(event.get("time")),
+                                      automatic=event.get("source") not in (None, "manual"),
+                                      running=not compaction_done))
+            compaction_done = False
+            continue
         if kind == "agent.message.appended":                       # kimi 1.x
             envelope = event.get("message") or {}
             message = envelope.get("message") or {}

@@ -256,3 +256,30 @@
   border-start-start-radius: var(--ui-pill);
   border-end-start-radius: var(--ui-pill);
 }
+
+/* Orca workbench: a quiet navigation rail and separate editor surfaces. */
+:root[data-orca][data-theme="night"] {
+  --page: #202020; --bg: #181818; --sidebar: #181818;
+  --surface: #202020; --surface2: #282828; --card: #242424; --card-hover: #303030;
+  --bubble: #30343b; --line: #353535; --line-strong: #4d4d4d;
+  --ink: #efefef; --muted: #b5b5b5; --faint: #9a9a9a; --accent: #9ebeff;
+  --green: #83c9a0; --danger: #f18f89; --ui-radius: 8px; --ui-pill: 5px;
+  --ui-control: #232323; --ui-divider: #353535; --shadow: 0 6px 20px rgb(0 0 0 / .24);
+}
+[data-orca] :is(.sidebar, .side-foot, .side-head, .sidebar .brand) { background: var(--sidebar); }
+[data-orca] .sidebar :is(.brand-name, .brand b) {font-size: 14px; font-weight: 650; letter-spacing: -.02em;}
+[data-orca] .sidebar :is(.brand-sub,.brand > span,.tree-count) {color:var(--faint); font-size:11px;}
+[data-orca] .sidebar :is(.pane, .tree-group > summary,.tpane,.tree-tool) {border-radius:4px;}
+[data-orca] .sidebar :is(.tree-session,.tree-window) > .tree-children {border-color:var(--line);}
+[data-orca] .sidebar :is(.project-tools button, .icon-btn, .chip-btn) {border-radius:5px;}
+[data-orca] :is(.app .topbar,header.top,.top) {
+  background:var(--sidebar); border-color:var(--line); backdrop-filter:none; -webkit-backdrop-filter:none;
+}
+[data-orca] .sidebar :is(.pane.selected,.tpane.in-grid) {background:var(--bubble); box-shadow:inset 2px 0 var(--accent);}
+[data-orca] .chat-message .assistant-body {border:0; background:transparent; box-shadow:none;}
+[data-orca] .chat-message .chat-bubble {background:var(--bubble); border:1px solid var(--line); border-radius:9px; box-shadow:none;}
+[data-orca] .composer {background:var(--page);border-color:transparent;}
+[data-orca] .composer .composer-card {background:var(--card);border:1px solid var(--line-strong);border-radius:10px;box-shadow:none;}
+[data-orca] .composer .send:not(:disabled) {background:var(--ink);color:var(--sidebar);}
+[data-orca] .workspace-head .mode-switch {background:var(--page);box-shadow:none;}
+[data-orca] .workspace-head .mode-btn.active {background:var(--card-hover);color:var(--ink);box-shadow:none;}

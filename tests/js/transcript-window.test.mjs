@@ -24,5 +24,6 @@ test('从缓存画出来后的第一次刷新走全量，补齐缓存里没有�
   assert.ok(page.includes('const fullFirst=!!state.needsFullTranscript;state.needsFullTranscript=false;'));
   assert.ok(page.includes('(!force&&!refresh&&!fullFirst&&state.transcriptMessages.length)'),
     '有标记就不要带 since，否则永远补不回缓存丢掉的头几条');
-  assert.ok(page.includes('const follow=atBottom()||fullFirst'), '补齐之后要还在底部');
+  assert.match(page, /const follow=state\.stick && !relayView && \(atBottom\(\) \|\| fullFirst\)/,
+    '补齐缓存时跟随正在底部的读者，保留中途开始阅读的位置');
 });

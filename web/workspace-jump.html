@@ -1,0 +1,9 @@
+<dialog id="workspace-jump" aria-label="快速切换会话" closedby="any">
+  <header><svg class="workspace-search-glyph" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><circle cx="10.5" cy="10.5" r="6.8"/><path d="m16 16 5 5"/></svg><input id="workspace-query" type="search" autofocus autocomplete="off" spellcheck="false"
+    role="combobox" aria-label="搜索会话" aria-controls="workspace-matches" aria-autocomplete="list" aria-expanded="true" placeholder="搜索编号、名称或主机">
+    <form method="dialog"><button type="submit" class="icon-btn" aria-label="关闭快速切换"><svg class="ico" aria-hidden="true"><use href="#i-close"/></svg></button></form></header>
+  <div id="workspace-matches" role="listbox" aria-label="匹配的会话"></div>
+  <footer class="workspace-picker-foot"><span id="workspace-match-count" role="status"></span>
+    <span class="workspace-key-hint" aria-hidden="true"><kbd>↑</kbd><kbd>↓</kbd> 选择　<kbd>↵</kbd> 打开</span>
+  </footer>
+</dialog>

@@ -27,10 +27,13 @@ test('聊天不会通过 CSS 类跳过离屏消息的绘制', () => {
 test('加载更早消息按"可见消息"锚定，而不是按 scrollHeight 差', () => {
   assert.ok(page.includes('function firstVisibleMessage()'), '锚点辅助函数要在');
   assert.ok(page.includes('function restoreAnchor(anchor)'), '恢复辅助函数要在');
-  assert.ok(page.includes('const previous=state.transcriptMessages.length,anchor=firstVisibleMessage();'),
-    'fetch 之前要取锚点');
-  assert.ok(page.includes('requestAnimationFrame(()=>{restoreAnchor(anchor);'),
-    '更新 DOM 后在下一帧恢复锚点');
+  const loader = page.slice(page.indexOf('async function loadEarlier()'),page.indexOf('function cachedTranscript('));
+  const fetch = loader.indexOf('await api(');
+  const anchor = loader.indexOf('firstVisibleMessage()');
+  const render = loader.indexOf('renderTranscriptNow(messages)');
+  const restore = loader.indexOf('restoreAnchor(anchor)');
+  assert.ok(fetch >= 0 && fetch < anchor && anchor < render && render < restore,
+    '响应到达后读取此刻的可见位置，插入旧消息后恢复');
   assert.ok(!page.includes('scroll.scrollTop+=scroll.scrollHeight-height'),
     'scrollHeight 差值补偿必须删掉');
 });
